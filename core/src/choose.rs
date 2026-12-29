@@ -215,8 +215,8 @@ fn says_something(data: &Dataset, spec: &Spec, chart: &Chart) -> bool {
 fn titled(data: &Dataset, measure: Option<usize>) -> String {
     match measure.map(|m| &data.columns[m]) {
         None => "Rows".into(),
-        Some(c) if c.agg == Agg::Average && c.name != OVERALL && !mentions(&c.name, &["average", "avg", "متوسط"]) => format!("Average {}", c.name),
-        Some(c) => c.name.clone(),
+        Some(c) if c.agg == Agg::Average && c.name != OVERALL && !mentions(&c.name, &["average", "avg", "متوسط"]) => format!("Average {}", isolate(&c.name)),
+        Some(c) => isolate(&c.name),
     }
 }
 
@@ -230,7 +230,8 @@ fn additive(data: &Dataset, measure: Option<usize>) -> bool {
     measure.is_none_or(|m| data.columns[m].agg == Agg::Sum && data.columns[m].nums().iter().all(|v| !(*v < 0.0)))
 }
 
-pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], out: &mut Vec<Assumption>) -> Spec {
+/// The dashboard, and every measure with its score, best first. `main` is the measure the user asked for.
+pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], main: Option<&str>, out: &mut Vec<Assumption>) -> (Spec, Vec<(usize, f64)>) {
     let rows = data.rows;
     let similar = similar_columns(data);
     if !similar.is_empty() {
@@ -249,6 +250,11 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], out
         .map(|(i, c)| (i, measure_score(c, rows)))
         .collect();
     measures.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    if let Some(at) = main.and_then(|m| measures.iter().position(|&(i, _)| data.columns[i].name == m)) {
+        let chosen = measures.remove(at);
+        measures.insert(0, chosen);
+    }
+    let scored = measures.clone();
     let measures: Vec<usize> = measures.into_iter().map(|m| m.0).collect();
     let primary = measures.first().copied();
 
@@ -303,7 +309,7 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], out
     };
 
     // Charts, each with a score.
-    let name = |i: usize| data.columns[i].name.clone();
+    let name = |i: usize| isolate(&data.columns[i].name);
     let what = titled(data, primary);
     let mut candidates: Vec<(f64, Chart)> = Vec::new();
     if let (Some(d), Some(_)) = (date, step) {
@@ -412,5 +418,5 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], out
     // Filters: the date range, then the best categories.
     let room = 4 - usize::from(spec.date.is_some());
     spec.filters = groups.iter().copied().filter(|&g| distinct(&data.columns[g]) <= 50).take(room).collect();
-    spec
+    (spec, scored)
 }

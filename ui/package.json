@@ -1,0 +1,19 @@
+{
+  "name": "sheet-dash-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build && node build-export.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "echarts": "^6.1.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  }
+}

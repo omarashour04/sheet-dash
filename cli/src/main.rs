@@ -9,6 +9,7 @@ const USAGE: &str = "sheetdash <file> [options]
   --timings            time each step (to stderr)
   --sheet N            use sheet N, from 0
   --header N           use row N as the header, 0 for none
+  --options JSON       corrections, e.g. {\"main\":\"Units\",\"aggs\":{\"Net\":\"average\"}}
   --keep-totals        count total rows as data
   --filters JSON       apply filters, e.g. {\"dates\":null,\"cats\":[{\"col\":2,\"codes\":[0]}]}
   --payload            print only the data and plan the exported file holds
@@ -28,6 +29,7 @@ fn run() -> Result<(), String> {
             "--payload" => payload = true,
             "--view" => view_only = true,
             "--keep-totals" => options.keep_totals = true,
+            "--options" => options = serde_json::from_str(&value("--options")?).map_err(|e| format!("bad options: {e}"))?,
             "--sheet" => options.sheet = Some(value("--sheet")?.parse().map_err(|_| "--sheet needs a number")?),
             "--header" => options.header_row = Some(value("--header")?.parse().map_err(|_| "--header needs a number")?),
             "--filters" => filters = serde_json::from_str(&value("--filters")?).map_err(|e| format!("bad filters: {e}"))?,
@@ -57,7 +59,7 @@ fn run() -> Result<(), String> {
         }
         let template = std::fs::read_to_string(&template).map_err(|e| format!("{}: {e}", template.display()))?;
         let at = Instant::now();
-        let html = export::page(&template, &analysis.dataset, &analysis.spec, &analysis.assumptions);
+        let html = export::page(&template, &analysis.dataset, &analysis.spec, &analysis.assumptions, None);
         std::fs::write(&out, &html).map_err(|e| format!("{}: {e}", out.display()))?;
         eprintln!("export  {:>8.0?} ({} KB)", at.elapsed(), html.len() / 1024);
     } else {
@@ -71,6 +73,8 @@ fn run() -> Result<(), String> {
                 "table": analysis.table,
                 "columns": analysis.columns,
                 "assumptions": analysis.assumptions,
+                "questions": analysis.questions,
+                "measures": analysis.measures,
                 "spec": analysis.spec,
                 "view": view,
             })

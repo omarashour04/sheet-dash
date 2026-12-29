@@ -12,6 +12,11 @@ The user never picks columns or chart types. `sheet-dash` is a working name.
   then `tools\make-excel-fixtures.ps1` for the `.xls` and password files (uses Excel).
 - Tests: `cargo test`
 - CLI: `cargo run --release -p sheetdash-cli -- <file> --timings`
+- UI: `npm run build` in `ui/` (also builds the WASM and the export template). Then the app:
+  `cargo build --release -p sheet-dash`. AI assistants use it as `sheet-dash.exe --mcp`.
+- Checks on the built app (each takes the exe and an output folder): `node tools/check-app.mjs`,
+  `tools/check-export.mjs` (opens real file dialogs), `tools/check-mcp.mjs`,
+  `tools/check-questions.mjs`. WASM against native: `node tools/check-wasm.mjs`.
 
 ## Rules
 - Fully offline: no accounts, no telemetry, no network calls at runtime. Libraries are bundled, no CDN.
@@ -23,7 +28,10 @@ The user never picks columns or chart types. `sheet-dash` is a working name.
 - Reading, profiling and calculations stay in `core/`, with no UI code. The UI only displays: never redo the maths in TypeScript.
 - Never add different currencies together. Total rows in the data are never counted.
 - Cell text can contain HTML: escape it everywhere, including chart tooltips and the exported file.
-- Look: like sofastdm, with its own logo and with motion. Obey the "reduce animation" setting.
+- Colour themes are defined and checked in `core/src/theme.rs`, saved in `%APPDATA%\sheet-dash`.
+- The MCP server returns summaries, never raw rows, and only creates new files.
+- Look: retro pixel style like sofastdm (stepped corners, motion), but its own, more professional colours
+  (warm paper, petrol, mustard, rust) and its own logo. Obey the "reduce animation" setting.
 - Target: a 100,000-row file opens in a few seconds. Measure it and report the real number.
 
 ## Working here

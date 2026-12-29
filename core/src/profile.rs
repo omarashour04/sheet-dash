@@ -13,6 +13,10 @@ pub(crate) struct Profile {
     pub column: Column,
     pub confidence: f64,
     pub reasons: Vec<String>,
+    /// Whether it is added up or averaged, and how sure that is.
+    pub adding: Adding,
+    /// A date to ask about, when nothing in the column settles its order.
+    pub unclear_date: Option<UnclearDate>,
     /// A date column that only says which year.
     pub year_only: bool,
 }
@@ -26,8 +30,15 @@ const MONEY: &[&str] = &[
     "amount", "cost", "revenue", "sale", "salary", "wage", "fee", "paid", "payment", "income", "expense", "budget", "profit", "spend", "spent",
     "charge", "tax", "vat", "discount", "bonus", "مبلغ", "تكلفه", "مرتب", "راتب", "ايراد", "مبيعات", "مصروف", "مصاريف", "دفع", "مدفوع", "ربح",
 ];
+const TOTAL: &[&str] = &["total", "subtotal", "اجمالي", "مجموع"];
 /// Words that mean money only when nothing else in the name says otherwise.
-const WEAK_MONEY: &[&str] = &["total", "value", "net", "gross", "اجمالي", "قيمه", "صافي", "مجموع"];
+const WEAK_MONEY: &[&str] = &["value", "net", "gross", "قيمه", "صافي"];
+const MEAN: &[&str] = &["average", "avg", "mean", "متوسط", "معدل"];
+const PERIOD: &[&str] = &["day", "week", "month", "quarter", "year"];
+/// How much there is at one moment. Adding January's stock to February's means nothing.
+const LEVEL: &[&str] = &["stock", "inventory", "headcount", "closing", "opening", "onhand", "hand", "remaining", "outstanding", "balance", "مخزون", "متبقي", "رصيد"];
+/// Words that turn a level into a movement, which does add up.
+const MOVED: &[&str] = &["sold", "sale", "received", "added", "removed", "purchased", "ordered", "used", "مباع", "وارد", "صادر"];
 const AVERAGED: &[&str] = &["grade", "score", "mark", "age", "rating", "rank", "temperature", "temp", "average", "avg", "mean", "gpa", "درجه", "درجات", "عمر", "تقييم", "متوسط", "معدل"];
 const PERCENT: &[&str] = &["percent", "percentage", "pct", "نسبه"];
 const GROUP_NUMBER: &[&str] = &["class", "group", "level", "floor", "section", "shift", "grade", "semester", "term", "فصل", "صف", "مجموعه", "دور", "مرحله"];
@@ -79,6 +90,17 @@ impl Name {
 
     fn has(&self, hints: &[&str]) -> bool {
         self.words.iter().any(|w| hints.iter().any(|h| w == h || w.strip_suffix('s') == Some(h) || w.strip_suffix("es") == Some(h)))
+    }
+
+    /// An amount for one thing or one hour, such as "Unit cost", "Hourly wage" or "Fee per visit".
+    fn for_one(&self) -> bool {
+        let word = |w: &str| self.words.iter().any(|x| x == w);
+        // "Unit sales" counts units, and "Units" is a count, so only these pairs mean one unit.
+        let one_unit = word("unit") && self.has(&["cost", "price", "fee", "charge", "tax", "vat", "discount", "profit", "margin", "amount", "revenue", "value", "weight"]);
+        let one_day = word("daily") && self.has(&["wage", "salary", "rate", "pay", "fee"]);
+        let arabic = (word("وحده") && (self.has(MONEY) || self.has(PRICE) || self.has(WEAK_MONEY))) || ["للوحده", "لكل", "بالساعه", "للساعه"].iter().any(|w| word(w));
+        let slash = ["/unit", "/hour", "/hr", "/day", "/kg", "/item", "/piece"].iter().any(|s| self.lower.replace(' ', "").contains(s));
+        word("per") || word("each") || word("hourly") || one_unit || one_day || arabic || slash
     }
 
     fn counts_things(&self) -> bool {
@@ -185,128 +207,175 @@ fn stats(cells: &[&Cell], reads: &[Option<Read>]) -> Stats {
 
 struct Guess {
     kind: Kind,
-    agg: Agg,
     confidence: f64,
     reasons: Vec<String>,
-    /// A number whose meaning the header doesn't give away.
-    unknown: bool,
+}
+
+/// A date that reads two ways.
+#[derive(Clone)]
+pub(crate) struct UnclearDate {
+    pub example: String,
+    pub day_first: i32,
+    pub month_first: i32,
+    pub guess: DateOrder,
+}
+
+/// Whether a column is added up or averaged. Judged apart from its type: a column can surely be
+/// money and still be unsafe to add up.
+#[derive(Clone, Copy)]
+pub(crate) struct Adding {
+    pub agg: Agg,
+    /// Finishes the sentence "it is added up because …".
+    pub why: &'static str,
+    /// When false, the user is told and asked.
+    pub sure: bool,
+}
+
+/// Decides from the header alone. `settle` then looks at the rest of the sheet.
+fn adding(name: &Name, money_marks: bool) -> Adding {
+    let sum = |why, sure| Adding { agg: Agg::Sum, why, sure };
+    let average = |why, sure| Adding { agg: Agg::Average, why, sure };
+    if name.has(MEAN) {
+        return average("the header says it is already an average", true);
+    }
+    if name.counts_things() {
+        return sum("it counts things", true);
+    }
+    if name.for_one() {
+        // "Revenue per month" can be one row per month, which does add up.
+        let period = name.has(PERIOD) && name.words.iter().any(|w| w == "per");
+        return average("it is an amount for one unit", !period);
+    }
+    if name.has(&["price", "سعر"]) && name.has(TOTAL) {
+        return sum("it is each row's total price", true);
+    }
+    if name.has(PRICE) {
+        return average("prices, rates and balances don't add up", true);
+    }
+    if name.has(AVERAGED) {
+        return average("scores, ages and ratings don't add up", true);
+    }
+    if name.has(COUNT) {
+        return sum("it counts things", true);
+    }
+    if name.has(MONEY) {
+        return sum("it is an amount of money", true);
+    }
+    if name.has(TOTAL) {
+        return sum("the header says it is a total", true);
+    }
+    if name.has(WEAK_MONEY) {
+        return sum("the header sounds like an amount of money", false);
+    }
+    if money_marks {
+        return sum("its values are money, though the header doesn't say what kind", false);
+    }
+    average("its header doesn't say what it measures", false)
 }
 
 fn guess(name: &Name, s: &Stats) -> Guess {
     let n = s.n.max(1) as f64;
-    let done = |kind, agg, share: f64, header: bool, reason: String| Guess {
+    let done = |kind, share: f64, header: bool, reason: String| Guess {
         kind,
-        agg,
         confidence: (share * if header { 1.0 } else { 0.8 }).clamp(0.0, 1.0),
         reasons: vec![reason],
-        unknown: false,
     };
     let of = |count: usize, what: &str| format!("{count} of {} values are {what}", s.n);
     if s.n == 0 {
-        return done(Kind::Text, Agg::Sum, 0.0, false, "it has no values".into());
+        return done(Kind::Text, 0.0, false, "it has no values".into());
     }
     let (date_share, number_share) = (s.dates as f64 / n, s.numbers as f64 / n);
     let whole = s.numbers > 0 && s.integers == s.numbers;
     let distinct = s.distinct.len();
 
     if date_share >= 0.8 {
-        return done(Kind::Date, Agg::Sum, date_share, name.has(DATE), of(s.dates, "dates"));
+        return done(Kind::Date, date_share, name.has(DATE), of(s.dates, "dates"));
     }
     if number_share >= 0.9 && whole && s.min >= 1900.0 && s.max <= 2100.0 && name.has(YEAR) {
-        return done(Kind::Date, Agg::Sum, number_share, true, "it holds years".into());
+        return done(Kind::Date, number_share, true, "it holds years".into());
     }
     // Serial numbers that lost their date format.
     if number_share >= 0.9 && s.min >= 20_000.0 && s.max <= 70_000.0 && name.has(DATE) && !name.counts_things() {
-        return done(Kind::Date, Agg::Sum, number_share, true, "its numbers are Excel dates".into());
+        return done(Kind::Date, number_share, true, "its numbers are Excel dates".into());
     }
     if s.bools as f64 / n >= 0.8 {
-        return done(Kind::Category, Agg::Sum, s.bools as f64 / n, false, "it holds yes or no".into());
+        return done(Kind::Category, s.bools as f64 / n, false, "it holds yes or no".into());
     }
 
     if number_share >= 0.8 {
         let numbers = of(s.numbers, "numbers");
         let money_marks = s.currencies.values().sum::<usize>() * 2 > s.numbers;
         let percent = s.percent_marks * 2 > s.numbers || name.lower.contains('%') || name.has(PERCENT);
-        let price = name.has(PRICE) || name.lower.contains(" per ");
-        let averaged = name.has(AVERAGED);
+        let price = name.has(PRICE);
         if percent {
-            return done(Kind::Percent, Agg::Average, number_share, true, "percentages are averaged, never summed".into());
+            return done(Kind::Percent, number_share, true, "it holds percentages, which are never added up".into());
         }
         if !money_marks {
             if name.has(PHONE) && whole {
-                return done(Kind::Id, Agg::Sum, number_share, true, "the header says phone number".into());
+                return done(Kind::Id, number_share, true, "the header says phone number".into());
             }
-            if name.is_identifier() && whole && !price && !name.has(MONEY) {
-                return done(Kind::Id, Agg::Sum, number_share, true, "the header says it is an ID".into());
+            if name.is_identifier() && whole && !price && !name.for_one() && !name.has(MONEY) {
+                return done(Kind::Id, number_share, true, "the header says it is an ID".into());
             }
             if s.code_like * 10 > s.numbers * 3 {
-                return done(Kind::Id, Agg::Sum, number_share, false, "it has leading zeros or very long numbers".into());
+                return done(Kind::Id, number_share, false, "it has leading zeros or very long numbers".into());
             }
             if name.has(GROUP_NUMBER) && whole && distinct <= 12 && s.max <= 20.0 {
-                return done(Kind::Category, Agg::Sum, number_share, true, "a few small numbers that name groups".into());
+                return done(Kind::Category, number_share, true, "a few small numbers that name groups".into());
             }
             // 1, 2, 3 … under no header is a row number.
             let row_number = whole && s.numbers >= 10 && distinct == s.numbers && s.max - s.min == (s.numbers - 1) as f64 && s.min <= 1.0;
             if row_number && !name.has(MONEY) && !name.has(COUNT) && !name.has(AVERAGED) {
-                return done(Kind::Id, Agg::Sum, number_share, false, "it counts 1, 2, 3 …".into());
+                return done(Kind::Id, number_share, false, "it counts 1, 2, 3 …".into());
             }
         }
         if money_marks {
-            let agg = if price || averaged { Agg::Average } else { Agg::Sum };
-            return done(Kind::Money, agg, number_share, true, "its values carry a currency".into());
+            return done(Kind::Money, number_share, true, "its values carry a currency".into());
         }
-        if price {
-            return done(Kind::Money, Agg::Average, number_share, true, "prices and balances are averaged".into());
+        if price || name.has(MONEY) {
+            return done(Kind::Money, number_share, true, "the header says it is money".into());
         }
-        if name.has(MONEY) {
-            let agg = if averaged { Agg::Average } else { Agg::Sum };
-            return done(Kind::Money, agg, number_share, true, "the header says it is money".into());
+        if name.counts_things() || name.has(COUNT) || name.has(AVERAGED) {
+            return done(Kind::Number, number_share, true, "the header says what it measures".into());
         }
-        if name.counts_things() || (name.has(COUNT) && !averaged) {
-            return done(Kind::Number, Agg::Sum, number_share, true, "the header says it counts things".into());
+        if name.has(TOTAL) || name.has(WEAK_MONEY) {
+            return done(Kind::Money, number_share, false, "the header suggests money".into());
         }
-        if averaged {
-            return done(Kind::Number, Agg::Average, number_share, true, "scores, ages and ratings are averaged".into());
-        }
-        if name.has(WEAK_MONEY) {
-            return done(Kind::Money, Agg::Sum, number_share, false, "the header suggests a money total".into());
-        }
-        let mut g = done(Kind::Number, Agg::Average, number_share, false, numbers);
-        g.unknown = true;
-        return g;
+        return done(Kind::Number, number_share, false, numbers);
     }
 
     let share = |k: usize| k as f64 / n;
     let unique = distinct as f64 / n;
     let length = s.text_chars as f64 / n;
     if name.has(PHONE) {
-        return done(Kind::Id, Agg::Sum, 1.0, true, "the header says phone number".into());
+        return done(Kind::Id, 1.0, true, "the header says phone number".into());
     }
     if name.is_identifier() && unique > 0.5 {
-        return done(Kind::Id, Agg::Sum, unique, true, "the header says it is an ID".into());
+        return done(Kind::Id, unique, true, "the header says it is an ID".into());
     }
     if length > 60.0 {
-        return done(Kind::Text, Agg::Sum, 0.9, false, "long free text".into());
+        return done(Kind::Text, 0.9, false, "long free text".into());
     }
     if unique > 0.9 && s.n >= 20 {
         let code = share(s.with_digits) > 0.8 && share(s.spaced) < 0.2;
         return if code {
-            done(Kind::Id, Agg::Sum, unique, false, "nearly every value is a different code".into())
+            done(Kind::Id, unique, false, "nearly every value is a different code".into())
         } else {
-            done(Kind::Text, Agg::Sum, unique, false, "nearly every value is different".into())
+            done(Kind::Text, unique, false, "nearly every value is different".into())
         };
     }
     if name.has(PLACE) {
-        return done(Kind::Place, Agg::Sum, 0.95, true, "the header says it is a place".into());
+        return done(Kind::Place, 0.95, true, "the header says it is a place".into());
     }
     if distinct <= 50 || distinct * 2 <= s.n {
-        return done(Kind::Category, Agg::Sum, 1.0 - unique * 0.5, false, format!("{distinct} different values that repeat"));
+        return done(Kind::Category, 1.0 - unique * 0.5, false, format!("{distinct} different values that repeat"));
     }
-    done(Kind::Text, Agg::Sum, unique, false, "too many different values to group".into())
+    done(Kind::Text, unique, false, "too many different values to group".into())
 }
 
 /// Picks day-first or month-first for the two-number dates of a column, and says whether it was a guess.
-fn date_order(reads: &[Option<Read>]) -> (DateOrder, bool, bool) {
+/// The last part is a date to ask about, when even the order of the rows doesn't settle it.
+fn date_order(reads: &[Option<Read>]) -> (DateOrder, bool, bool, Option<UnclearDate>) {
     let numeric = || reads.iter().flatten().filter_map(|r| r.date).filter(|d| matches!(d, parse::Date::Numeric { .. }));
     let (mut day_only, mut month_only) = (0usize, 0usize);
     for d in numeric() {
@@ -317,11 +386,11 @@ fn date_order(reads: &[Option<Read>]) -> (DateOrder, bool, bool) {
         }
     }
     if numeric().next().is_none() {
-        return (DateOrder::DayFirst, false, false);
+        return (DateOrder::DayFirst, false, false, None);
     }
     if day_only + month_only > 0 {
         let order = if month_only > day_only { DateOrder::MonthFirst } else { DateOrder::DayFirst };
-        return (order, day_only > 0 && month_only > 0, true);
+        return (order, day_only > 0 && month_only > 0, true, None);
     }
     // Both readings work, so take the one that leaves the dates better sorted, else day first.
     let sorted = |order| {
@@ -330,8 +399,17 @@ fn date_order(reads: &[Option<Read>]) -> (DateOrder, bool, bool) {
         let down = days.windows(2).filter(|w| w[1] <= w[0]).count();
         up.max(down)
     };
-    let order = if sorted(DateOrder::MonthFirst) > sorted(DateOrder::DayFirst) { DateOrder::MonthFirst } else { DateOrder::DayFirst };
-    (order, true, true)
+    let (by_day, by_month) = (sorted(DateOrder::DayFirst), sorted(DateOrder::MonthFirst));
+    let order = if by_month > by_day { DateOrder::MonthFirst } else { DateOrder::DayFirst };
+    // Rows in perfect order one way and not the other are proof enough.
+    let settled = by_day != by_month && by_day.max(by_month) + 1 == numeric().count() && numeric().count() >= 5;
+    let example = numeric().find_map(|d| match d {
+        parse::Date::Numeric { a, b, year } if a != b => {
+            Some(UnclearDate { example: format!("{a}/{b}/{year}"), day_first: d.day(DateOrder::DayFirst)?, month_first: d.day(DateOrder::MonthFirst)?, guess: order })
+        }
+        _ => None,
+    });
+    (order, true, true, example.filter(|_| !settled))
 }
 
 fn category(cells: &[&Cell]) -> (Vec<String>, Vec<u32>, usize) {
@@ -383,7 +461,49 @@ pub(crate) fn profile(sheet: &Sheet, table: &Table, options: &Options, out: &mut
         })
         .collect();
     separate_currency(&mut profiles, options, out);
+    settle(&mut profiles, out);
     profiles
+}
+
+const CHOSEN: &str = "you chose this";
+
+/// Second thoughts on adding up, now that the whole sheet is known, and the list of doubtful ones.
+fn settle(profiles: &mut [Profile], out: &mut Vec<Assumption>) {
+    let dated = profiles.iter().any(|p| {
+        let mut days = p.column.dates().iter().filter(|&&d| d != NO_DATE);
+        days.next().is_some_and(|first| days.any(|d| d != first))
+    });
+    let headers: Vec<Name> = profiles.iter().map(|p| Name::new(&p.column.name)).collect();
+    let counted = profiles.iter().zip(&headers).any(|(p, h)| p.column.kind == Kind::Number && p.column.agg == Agg::Sum && !h.has(LEVEL));
+    let money = profiles.iter().zip(&headers).any(|(p, h)| p.column.kind == Kind::Money && (!p.column.currency.is_empty() || h.has(MONEY) || h.has(PRICE)));
+    for (p, header) in profiles.iter_mut().zip(&headers) {
+        if !matches!(p.column.kind, Kind::Money | Kind::Number) {
+            continue;
+        }
+        if p.adding.why != CHOSEN {
+            let a = &mut p.adding;
+            if header.has(LEVEL) && !header.has(MOVED) && !header.for_one() {
+                if a.agg == Agg::Sum && dated {
+                    *a = Adding { agg: Agg::Average, why: "it looks like how much there was at one moment, and the sheet covers several dates", sure: false };
+                } else if a.agg == Agg::Average && header.has(&["balance", "رصيد"]) && !dated {
+                    *a = Adding { why: "balances usually don't add up, though one row per customer or account would", sure: false, ..*a };
+                }
+            } else if a.agg == Agg::Average && header.words.len() == 1 && header.has(&["price", "سعر"]) && dated && !counted {
+                *a = Adding { why: "it is a price, though with no quantity column it may be what each row paid", sure: false, ..*a };
+            } else if header.words.len() == 1 && header.has(TOTAL) && !money && !counted {
+                *a = Adding { why: "the header says it is a total, but nothing in the sheet says of what", sure: false, ..*a };
+            }
+            p.column.agg = a.agg;
+        }
+        let (did, not) = if p.column.agg == Agg::Sum { ("added up", "averaged") } else { ("averaged", "added up") };
+        if !p.adding.sure {
+            out.push(Assumption::new(
+                format!("agg:{}", p.column.name),
+                format!("{} is {did}, not {not}, because {}.", fmt::isolate(&p.column.name), p.adding.why),
+                Some(Fix::Agg { column: p.column.name.clone(), current: p.column.agg }),
+            ));
+        }
+    }
 }
 
 fn column(name: &str, cells: &[&Cell], options: &Options, out: &mut Vec<Assumption>) -> Profile {
@@ -396,30 +516,25 @@ fn column(name: &str, cells: &[&Cell], options: &Options, out: &mut Vec<Assumpti
     let s = stats(cells, &reads);
     let mut g = guess(&header, &s);
     if let Some(&kind) = options.kinds.get(name) {
-        if kind != g.kind {
-            g.agg = match kind {
-                Kind::Money | Kind::Number => Agg::Sum,
-                Kind::Percent => Agg::Average,
-                _ => g.agg,
-            };
-            g.kind = kind;
-            g.confidence = 1.0;
-            g.reasons = vec!["you chose this type".into()];
-            g.unknown = false;
-        }
+        g.kind = kind;
+        g.confidence = 1.0;
+        g.reasons = vec!["you chose this type".into()];
     }
-    if let Some(&agg) = options.aggs.get(name) {
-        g.agg = agg;
-        g.unknown = false;
-    }
-    if g.kind == Kind::Percent {
-        g.agg = Agg::Average;
-    }
+    let how = match g.kind {
+        Kind::Percent => Adding { agg: Agg::Average, why: "percentages don't add up", sure: true },
+        Kind::Money | Kind::Number => match options.aggs.get(name) {
+            Some(&agg) => Adding { agg, why: CHOSEN, sure: true },
+            None => adding(&header, s.currencies.values().sum::<usize>() * 2 > s.numbers),
+        },
+        _ => Adding { agg: Agg::Sum, why: "", sure: true },
+    };
 
     let mut p = Profile {
-        column: Column { name: name.to_string(), kind: g.kind, agg: g.agg, currency: String::new(), data: Values::Text },
+        column: Column { name: name.to_string(), kind: g.kind, agg: how.agg, currency: String::new(), data: Values::Text },
         confidence: g.confidence,
         reasons: g.reasons,
+        adding: how,
+        unclear_date: None,
         year_only: false,
     };
     let id = |what: &str| format!("{what}:{name}");
@@ -437,9 +552,11 @@ fn column(name: &str, cells: &[&Cell], options: &Options, out: &mut Vec<Assumpti
 
     match g.kind {
         Kind::Date => {
-            let (mut order, ambiguous, numeric) = date_order(&reads);
+            let (mut order, ambiguous, numeric, example) = date_order(&reads);
             if let Some(&chosen) = options.date_orders.get(name) {
                 order = chosen;
+            } else {
+                p.unclear_date = example;
             }
             let serial = s.numbers as f64 >= s.n as f64 * 0.8 && s.max >= 20_000.0;
             let years = s.numbers as f64 >= s.n as f64 * 0.8 && s.min >= 1900.0 && s.max <= 2100.0;
@@ -519,13 +636,6 @@ fn column(name: &str, cells: &[&Cell], options: &Options, out: &mut Vec<Assumpti
             if unmarked_fractions {
                 out.push(Assumption::new(id("fraction"), format!("{shown} holds fractions such as 0.25, shown as 25%."), kind_fix(g.kind)));
             }
-            if g.unknown {
-                out.push(Assumption::new(
-                    id("agg"),
-                    format!("{shown} is averaged, not summed, because its header doesn't say what it measures."),
-                    Some(Fix::Agg { column: name.to_string(), current: g.agg }),
-                ));
-            }
         }
         Kind::Category | Kind::Place | Kind::Id => {
             let (words, codes, merged) = category(cells);
@@ -554,7 +664,7 @@ fn column(name: &str, cells: &[&Cell], options: &Options, out: &mut Vec<Assumpti
             kind_fix(g.kind),
         ));
     }
-    if g.confidence < 0.6 && g.kind != Kind::Text && !g.unknown && junk_count == 0 {
+    if g.confidence < 0.6 && g.kind != Kind::Text && junk_count == 0 {
         out.push(Assumption::new(id("kind"), format!("{shown} was taken to be {}.", kind_words(g.kind)), kind_fix(g.kind)));
     }
     p
@@ -658,6 +768,16 @@ mod tests {
         assert_eq!(kind_of("Year", &["2023", "2024"]).0, Date);
         assert_eq!(kind_of("When", &["2025-01-02", "2025-02-03"]).0, Date);
         assert_eq!(kind_of("City", &["Cairo", "Giza", "Cairo", "Giza"]).0, Place);
+        assert_eq!(kind_of("Unit Cost", &n), (Money, Average));
+        assert_eq!(kind_of("Hourly Wage", &n), (Money, Average));
+        assert_eq!(kind_of("Cost per unit", &n), (Money, Average));
+        assert_eq!(kind_of("Units per box", &n), (Number, Average));
+        assert_eq!(kind_of("تكلفة الوحدة", &n), (Money, Average));
+        assert_eq!(kind_of("Unit sales", &n), (Money, Sum));
+        assert_eq!(kind_of("Monthly salary", &n), (Money, Sum));
+        assert_eq!(kind_of("Total Price", &n), (Money, Sum));
+        assert_eq!(kind_of("Total unit price", &n), (Money, Average));
+        assert_eq!(kind_of("Average units", &n), (Number, Average));
         assert_eq!(kind_of("Payment", &["Cash", "Card", "Cash", "Card"]).0, Category);
     }
 

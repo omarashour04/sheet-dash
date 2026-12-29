@@ -102,7 +102,7 @@ fn parts_add_up_to_the_whole() {
         }
         for chart in &whole.charts {
             // Every chart that splits the main total must show all of it.
-            if matches!(chart.kind, ChartKind::Trend | ChartKind::Bars | ChartKind::Donut | ChartKind::Weekday) && chart.title.starts_with(&a.dataset.columns[a.spec.measure.unwrap()].name) {
+            if matches!(chart.kind, ChartKind::Trend | ChartKind::Bars | ChartKind::Donut | ChartKind::Weekday) && chart.title.replace(['\u{2068}', '\u{2069}'], "").starts_with(&a.dataset.columns[a.spec.measure.unwrap()].name) {
                 let shown: f64 = chart.series[0].values.iter().flatten().sum();
                 assert!(close(shown, main), "{file}: {} shows {shown}, not {main}", chart.title);
             }
@@ -253,4 +253,103 @@ fn source_is_never_modified() {
     query(&a.dataset, &a.spec, &Filters::default());
     assert_eq!(std::fs::read(&path).unwrap(), before.0);
     assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before.1);
+}
+
+/// A CSV written to a temporary file, opened and removed again.
+fn csv(name: &str, text: &str) -> Book {
+    let path = std::env::temp_dir().join(format!("sheetdash-{}-{name}.csv", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    let book = open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    book
+}
+
+/// Sixty rows; `row` gets the row number.
+fn rows(header: &str, row: impl Fn(usize) -> String) -> String {
+    std::iter::once(header.to_string()).chain((0..60).map(row)).collect::<Vec<_>>().join("\n")
+}
+
+fn ids(a: &Analysis) -> Vec<&str> {
+    a.questions.iter().map(|q| q.id.as_str()).collect()
+}
+
+#[test]
+fn clear_files_ask_nothing() {
+    for file in ["clean_sales.xlsx", "messy_sales.xlsx", "arabic_sales.csv", "grades.xlsx", "expenses.csv", "catalog.xlsx"] {
+        assert_eq!(ids(&run(file)), Vec::<&str>::new(), "{file}");
+    }
+}
+
+#[test]
+fn amounts_for_one_unit_are_not_added_up() {
+    let text = rows("Date,Product,Units,Unit Cost,Closing Stock,Hourly Wage", |i| {
+        format!("2025-{:02}-{:02},P{},{},{}.5,{},{}", i % 12 + 1, i % 28 + 1, i % 3, i % 9 + 1, 50 + i % 40, 200 + i * 3, 40 + i % 30)
+    });
+    let a = analyze(&csv("units", &text), &Options::default()).unwrap();
+    assert_eq!(a.measures[0], "Units");
+    for name in ["Unit Cost", "Closing Stock", "Hourly Wage"] {
+        assert_eq!(column(&a, name).1.agg, Agg::Average, "{name}");
+    }
+    assert!(a.assumptions.iter().any(|x| x.id == "agg:Closing Stock"));
+}
+
+#[test]
+fn an_answer_settles_its_question() {
+    let text = rows("Date,Branch,Revenue,Total Sales,Net", |i| {
+        format!("{}/{}/2025,B{},{},{},{}", i * 7 % 12 + 1, i * 5 % 12 + 1, i % 3, 100 + i * 37 % 800, 90 + i * 53 % 800, 5 + i % 40)
+    });
+    let book = csv("doubt", &text);
+    let mut options = Options::default();
+    let first = analyze(&book, &options).unwrap();
+    assert_eq!(ids(&first), ["date:Date", "main", "agg:Net"]);
+    assert!(first.questions.iter().all(|q| q.choices.iter().filter(|c| c.guess).count() == 1), "one guess each");
+
+    // The second choice each time, so every answer changes something.
+    for q in &first.questions {
+        let set = q.choices[1].set.clone();
+        options.kinds.extend(set.kinds);
+        options.aggs.extend(set.aggs);
+        options.date_orders.extend(set.date_orders);
+        options.main = set.main.or(options.main);
+    }
+    let after = analyze(&book, &options).unwrap();
+    assert_eq!(ids(&after), Vec::<&str>::new());
+    assert_eq!(after.measures[0], "Total Sales");
+    assert_eq!(column(&after, "Net").1.agg, Agg::Average);
+    assert_ne!(column(&first, "Date").1.dates(), column(&after, "Date").1.dates());
+
+    // Agreeing with a guess settles it too.
+    options.aggs.insert("Net".into(), Agg::Sum);
+    assert_eq!(ids(&analyze(&book, &options).unwrap()), Vec::<&str>::new());
+}
+
+#[test]
+fn months_side_by_side_get_one_question() {
+    let text = rows("Shop,Jan,Feb,Mar", |i| format!("S{},{},{},{}", i % 7, 200 + i * 7, 210 + i * 5, 190 + i * 6));
+    let a = analyze(&csv("months", &text), &Options::default()).unwrap();
+    assert_eq!(ids(&a), ["agg:Jan"]);
+    assert_eq!(a.questions[0].choices[0].set.aggs.len(), 3);
+}
+
+#[test]
+fn corrections_are_remembered_for_the_same_columns() {
+    let home = std::env::temp_dir().join(format!("sheetdash-memory-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let book = open(&data("messy_sales.xlsx")).unwrap();
+    let key = memory::key(&analyze(&book, &Options::default()).unwrap());
+    assert!(memory::recall(&home, &key, &book).is_none());
+
+    let options = Options { sheet: Some(0), main: Some("Units".into()), ..Options::default() };
+    memory::remember(&home, &key, &book, &options).unwrap();
+    assert_eq!(memory::recall(&home, &key, &book), Some(options.clone()));
+    assert!(memory::recall(&home, &["Other".into()], &book).is_none());
+    // The chosen sheet isn't in this file.
+    assert!(memory::recall(&home, &key, &open(&data("clean_sales.xlsx")).unwrap()).is_none());
+
+    memory::remember(&home, &key, &book, &Options::default()).unwrap();
+    assert!(memory::recall(&home, &key, &book).is_none());
+    std::fs::write(home.join("corrections.json"), "{").unwrap();
+    assert!(memory::recall(&home, &key, &book).is_none(), "a damaged file is ignored");
+    memory::remember(&home, &key, &book, &options).unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
 }

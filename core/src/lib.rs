@@ -9,6 +9,7 @@ pub mod fmt;
 mod insights;
 pub mod model;
 mod query;
+pub mod theme;
 
 pub use model::*;
 pub use query::query;
@@ -16,7 +17,13 @@ pub use query::query;
 #[cfg(feature = "read")]
 mod analyze;
 #[cfg(feature = "read")]
+mod ask;
+#[cfg(feature = "read")]
 mod choose;
+#[cfg(feature = "read")]
+pub mod library;
+#[cfg(feature = "read")]
+pub mod memory;
 #[cfg(feature = "read")]
 pub mod parse;
 #[cfg(feature = "read")]
@@ -28,5 +35,7 @@ mod table;
 
 #[cfg(feature = "read")]
 pub use analyze::{analyze, Analysis, Assumption, ColumnInfo, Fix, Options, TableInfo};
+#[cfg(feature = "read")]
+pub use ask::{Choice, Question};
 #[cfg(feature = "read")]
 pub use read::{open, Book, Error};

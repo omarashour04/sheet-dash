@@ -4,3 +4,4 @@ ui/dist/
 app/gen/
 testdata/big_*
 dist/
+ui/dist-export/

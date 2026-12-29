@@ -44,6 +44,20 @@ fn group(s: &str) -> String {
     out
 }
 
+/// Short enough for a histogram's axis: 500, 2.5K, 1.2M.
+pub fn compact(v: f64) -> String {
+    let a = v.abs();
+    if a >= 1e9 {
+        format!("{}B", trim(v / 1e9, 2))
+    } else if a >= 1e6 {
+        format!("{}M", trim(v / 1e6, 2))
+    } else if a >= 1e3 {
+        format!("{}K", trim(v / 1e3, 2))
+    } else {
+        trim(v, 2)
+    }
+}
+
 pub fn value(v: f64, unit: &Unit) -> String {
     let n = number(v);
     if unit.percent {

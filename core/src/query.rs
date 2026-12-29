@@ -1,7 +1,7 @@
 //! One function answers everything on screen: `query(dataset, spec, filters) -> view`.
 
 use crate::dates::{self, WEEKDAYS};
-use crate::fmt::already_says;
+use crate::fmt::{already_says, isolate};
 use crate::insights::insights;
 use crate::model::*;
 
@@ -167,7 +167,7 @@ fn prefixed(agg: Agg, name: &str) -> String {
     if already_says(name, agg) {
         name.to_string()
     } else {
-        format!("{word} {name}")
+        format!("{word} {}", isolate(name))
     }
 }
 
@@ -191,7 +191,7 @@ fn kpi(data: &Dataset, spec: &Spec, mask: &Mask, k: &Kpi) -> Option<KpiView> {
             }
             // The blank word is empty once an export has dropped an ID column's text.
             let n = seen.iter().zip(words).filter(|(s, w)| **s && w.as_str() != BLANK).count();
-            return Some(KpiView { label: format!("Unique {}", c.name), value: Some(n as f64), unit: Unit::default(), spark: Vec::new() });
+            return Some(KpiView { label: format!("Unique {}", isolate(&c.name)), value: Some(n as f64), unit: Unit::default(), spark: Vec::new() });
         }
     };
     let y = measure(data, col);
@@ -232,7 +232,7 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
         note: String::new(),
     };
     let selected_codes = |col: usize| filters.cats.iter().find(|f| f.col == col && !f.codes.is_empty()).map(|f| f.codes.as_slice());
-    let series = |values: Vec<Option<f64>>, name: &str| Series { name: name.to_string(), values, color: 0, code: None };
+    let series = |values: Vec<Option<f64>>, name: &str| Series { name: name.to_string(), values, color: 0, code: None, dimmed: false };
 
     match c.kind {
         ChartKind::Trend | ChartKind::Stacked => {
@@ -262,11 +262,9 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
                 let picked = selected_codes(split);
                 for code in order {
                     let rows = mask.rows(ignore).filter(|&r| codes[r] as usize == code);
-                    let mut values: Vec<Option<f64>> = by_period(days, step, first, last, y, rows).iter().map(|a| a.value(counting, c.agg)).collect();
-                    if picked.is_some_and(|p| !p.contains(&(code as u32))) {
-                        values.iter_mut().for_each(|v| *v = None);
-                    }
-                    view.series.push(Series { name: words[code].clone(), values, color: ranks[code], code: Some(code as u32) });
+                    let values = by_period(days, step, first, last, y, rows).iter().map(|a| a.value(counting, c.agg)).collect();
+                    let dimmed = picked.is_some_and(|p| !p.contains(&(code as u32)));
+                    view.series.push(Series { name: words[code].clone(), values, color: ranks[code], code: Some(code as u32), dimmed });
                 }
             }
         }
@@ -343,7 +341,12 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
                 }
             }
             let unit = view.unit.clone();
-            view.items = (0..bins.count).map(|i| Item { label: bins.label(i, &unit), ..Item::default() }).collect();
+            view.items = (0..bins.count).map(|i| Item { label: bins.label(i), ..Item::default() }).collect();
+            if !unit.currency.is_empty() {
+                view.note = format!("Values in {}", unit.currency);
+            } else if unit.percent {
+                view.note = "Values in %".into();
+            }
             view.x_name = view.y_name.clone();
             view.x_unit = unit;
             view.unit = Unit::default();
@@ -413,12 +416,12 @@ impl Bins {
         (((v - self.start) / self.width).floor().max(0.0) as usize).min(self.count - 1)
     }
 
-    fn label(&self, i: usize, unit: &Unit) -> String {
+    fn label(&self, i: usize) -> String {
         let low = self.start + self.width * i as f64;
         if self.whole {
-            return crate::fmt::value(low, unit);
+            return crate::fmt::compact(low);
         }
-        format!("{} to {}", crate::fmt::number(low), crate::fmt::value(low + self.width, unit))
+        format!("{}–{}", crate::fmt::compact(low), crate::fmt::compact(low + self.width))
     }
 }
 

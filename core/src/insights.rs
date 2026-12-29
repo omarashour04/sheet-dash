@@ -150,7 +150,7 @@ fn by_group(data: &Dataset, spec: &Spec, mask: &Mask, s: &Subject) -> (Option<St
     groups.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let (top, best) = groups[0];
     let top_name = isolate(&words[top]);
-    let name = &column.name;
+    let name = isolate(&column.name);
     if average {
         let mut all = Acc::default();
         totals.iter().for_each(|&t| all.merge(t));
@@ -251,7 +251,7 @@ fn related(data: &Dataset, spec: &Spec, mask: &Mask) -> Option<String> {
     if n < 10 || r.abs() < 0.5 {
         return None;
     }
-    let (a, b) = (&data.columns[a].name, &data.columns[b].name);
+    let (a, b) = (isolate(&data.columns[a].name), isolate(&data.columns[b].name));
     Some(if r > 0.0 {
         format!("{a} and {b} rise together (correlation {r:.2}).")
     } else {
@@ -275,7 +275,7 @@ fn compared(data: &Dataset, spec: &Spec, mask: &Mask) -> Option<String> {
         return None;
     }
     scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let show = |(i, v): (usize, f64)| format!("{} at {}", data.columns[i].name, value(v, &data.columns[i].unit()));
+    let show = |(i, v): (usize, f64)| format!("{} at {}", isolate(&data.columns[i].name), value(v, &data.columns[i].unit()));
     let kind = if chart.agg == Agg::Sum { "total" } else { "average" };
     Some(format!("The highest {kind} is {}, and the lowest is {}.", show(scores[0]), show(scores[scores.len() - 1])))
 }
@@ -290,7 +290,7 @@ pub(crate) fn insights(data: &Dataset, spec: &Spec, mask: &Mask) -> Vec<String> 
         y: measure(data, spec.measure),
         agg: column.map(|c| c.agg).unwrap_or_default(),
         unit: column.map(|c| c.unit()).unwrap_or_default(),
-        name: column.map(|c| c.name.clone()).unwrap_or_else(|| "rows".into()),
+        name: column.map(|c| isolate(&c.name)).unwrap_or_else(|| "rows".into()),
     };
     let (change, best) = over_time(data, spec, mask, &s);
     let (leader, three) = by_group(data, spec, mask, &s);
@@ -318,7 +318,7 @@ pub(crate) fn insights(data: &Dataset, spec: &Spec, mask: &Mask) -> Vec<String> 
     if out.len() < 3 {
         if let Some((col, days)) = spec.date.map(|d| (&data.columns[d], data.columns[d].dates())) {
             if let Some((a, b)) = span(mask.rows(0).map(|r| days[r])) {
-                out.push(format!("{} runs from {} to {}.", col.name, dates::label(a, Step::Day), dates::label(b, Step::Day)));
+                out.push(format!("{} runs from {} to {}.", isolate(&col.name), dates::label(a, Step::Day), dates::label(b, Step::Day)));
             }
         }
     }

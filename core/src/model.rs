@@ -223,6 +223,8 @@ pub struct Series {
     pub color: usize,
     /// The split category's code, for stacked charts.
     pub code: Option<u32>,
+    /// Another series is the chosen one.
+    pub dimmed: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]

@@ -1,6 +1,7 @@
 //! The exported file: the UI, the calculations as WebAssembly, and only the data the dashboard uses.
 
 use crate::model::*;
+use crate::theme::Resolved;
 use serde::Serialize;
 
 const PLACEHOLDER: &str = "__SHEETDASH_DATA__";
@@ -11,6 +12,7 @@ struct Payload<'a, A: Serialize> {
     spec: Spec,
     /// Read-only notes for the "What I assumed" drawer.
     assumptions: &'a [A],
+    theme: Option<&'a Resolved>,
 }
 
 /// Keeps the columns the dashboard reads and renumbers them.
@@ -84,9 +86,9 @@ pub fn script_json<T: Serialize>(value: &T) -> String {
 }
 
 /// Fills the template built by `ui/build-export.mjs` with the dashboard's data.
-pub fn page<A: Serialize>(template: &str, data: &Dataset, spec: &Spec, assumptions: &[A]) -> String {
+pub fn page<A: Serialize>(template: &str, data: &Dataset, spec: &Spec, assumptions: &[A], theme: Option<&Resolved>) -> String {
     let (dataset, spec) = used_only(data, spec);
-    template.replacen(PLACEHOLDER, &script_json(&Payload { dataset, spec, assumptions }), 1)
+    template.replacen(PLACEHOLDER, &script_json(&Payload { dataset, spec, assumptions, theme }), 1)
 }
 
 #[cfg(test)]
@@ -107,7 +109,7 @@ mod tests {
             columns: vec![cat("Secret", Kind::Category, "hidden"), cat("City", Kind::Category, "</script><b>"), cat("Order", Kind::Id, "A-1")],
         };
         let spec = Spec { filters: vec![1], kpis: vec![Kpi::Distinct { col: 2 }], ..Spec::default() };
-        let html = page::<String>("<script type=\"application/json\">__SHEETDASH_DATA__</script>", &data, &spec, &[]);
+        let html = page::<String>("<script type=\"application/json\">__SHEETDASH_DATA__</script>", &data, &spec, &[], None);
         assert!(!html.contains("hidden"), "unused columns are left out");
         assert!(!html.contains("A-1"), "ID text is left out");
         assert_eq!(html.matches("</script>").count(), 1, "cell text cannot close the script");

@@ -5,13 +5,14 @@ use crate::fmt::isolate;
 use crate::model::*;
 use crate::parse::DateOrder;
 use crate::profile::{self, Profile};
+use crate::ask::{self, Doubt, Question};
 use crate::read::{Book, Error, Sheet};
 use crate::table::{self, Table};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The user's corrections. Everything left empty is guessed.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Options {
     /// Sheet number, from 0.
@@ -22,6 +23,8 @@ pub struct Options {
     pub aggs: BTreeMap<String, Agg>,
     pub date_orders: BTreeMap<String, DateOrder>,
     pub keep_totals: bool,
+    /// The column the dashboard is about.
+    pub main: Option<String>,
 }
 
 /// One control the "What I assumed" drawer can offer.
@@ -51,6 +54,7 @@ impl Assumption {
 }
 
 #[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct ColumnInfo {
     pub name: String,
     pub kind: Kind,
@@ -58,6 +62,9 @@ pub struct ColumnInfo {
     pub currency: String,
     pub confidence: f64,
     pub reasons: Vec<String>,
+    /// Why a number is added up or averaged; empty for other columns.
+    pub agg_reason: String,
+    pub agg_sure: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -78,6 +85,10 @@ pub struct Analysis {
     pub assumptions: Vec<Assumption>,
     pub columns: Vec<ColumnInfo>,
     pub table: TableInfo,
+    /// What the user should be asked, the most important first.
+    pub questions: Vec<Question>,
+    /// The columns the dashboard could be about, the best first.
+    pub measures: Vec<String>,
 }
 
 /// How much real table a sheet holds, for picking the main one.
@@ -106,12 +117,12 @@ pub fn analyze(book: &Book, options: &Options) -> Result<Analysis, Error> {
         .filter(|(i, _)| chosen.is_none_or(|c| c == *i))
         .filter_map(|(i, s)| table::find(s, options.header_row, options.keep_totals).map(|t| (i, t)))
         .collect();
-    let (index, table) = tables
-        .into_iter()
-        // The first of equally good sheets wins.
-        .rev()
-        .max_by(|a, b| weight(&a.1, &book.sheets[a.0]).total_cmp(&weight(&b.1, &book.sheets[b.0])))
-        .ok_or(Error::Empty)?;
+    let mut tables: Vec<(f64, usize, Table)> = tables.into_iter().map(|(i, t)| (weight(&t, &book.sheets[i]), i, t)).collect();
+    // The sort is stable, so the first of equally good sheets wins.
+    tables.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let best = tables.first().map_or(0.0, |t| t.0);
+    let rival_sheets: Vec<usize> = tables.iter().filter(|t| t.0 > 0.0 && t.0 >= best * 0.8).map(|t| t.1).collect();
+    let (_, index, table) = tables.into_iter().next().ok_or(Error::Empty)?;
     if table.rows.is_empty() || table.cols.is_empty() {
         return Err(Error::Empty);
     }
@@ -168,12 +179,21 @@ pub fn analyze(book: &Book, options: &Options) -> Result<Analysis, Error> {
             currency: p.column.currency.clone(),
             confidence: p.confidence,
             reasons: p.reasons.clone(),
+            agg_reason: p.adding.why.to_string(),
+            agg_sure: p.adding.sure,
         })
         .collect();
     let year_only: Vec<usize> = profiles.iter().enumerate().filter(|(_, p)| p.year_only).map(|(i, _)| i).collect();
+    let doubts: Vec<Doubt> = profiles
+        .iter()
+        .map(|p| Doubt { adding: p.adding, date: p.unclear_date.clone(), group: p.column.kind == Kind::Category && p.confidence < 0.6 })
+        .collect();
     let mut dataset = Dataset { rows: table.rows.len(), columns: profiles.into_iter().map(|p| p.column).collect() };
     let title = book.name.rsplit_once('.').map_or(book.name.as_str(), |(stem, _)| stem).to_string();
-    let spec = choose::choose(&mut dataset, title, &year_only, &mut assumptions);
+    let (spec, measures) = choose::choose(&mut dataset, title, &year_only, options.main.as_deref(), &mut assumptions);
+    let rival_sheets: Vec<(usize, String)> = rival_sheets.into_iter().map(|i| (i, sheets[i].clone())).collect();
+    let questions = ask::questions(&dataset, &spec, &doubts, &measures, &rival_sheets, options);
+    let measures = measures.into_iter().map(|(i, _)| dataset.columns[i].name.clone()).collect();
     let info = TableInfo { sheet: sheet.name.clone(), sheets, header_row, rows: dataset.rows, columns: table.cols.len() };
-    Ok(Analysis { dataset, spec, assumptions, columns, table: info })
+    Ok(Analysis { dataset, spec, assumptions, columns, table: info, questions, measures })
 }

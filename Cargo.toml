@@ -1,5 +1,7 @@
 [workspace]
-members = ["core", "cli", "wasm"]
+members = ["core", "cli", "wasm", "app"]
+# The app needs the built UI, so plain `cargo test` leaves it out. Build it with `-p sheet-dash`.
+default-members = ["core", "cli", "wasm"]
 resolver = "2"
 
 [profile.release]
