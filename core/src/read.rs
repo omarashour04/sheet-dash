@@ -1,6 +1,7 @@
 //! Turns an Excel or CSV file into rows of cells. The file is read whole and closed, never written.
 
 use crate::lang::{ltr, Lang};
+use crate::link::Clash;
 use crate::parse;
 use crate::shape::{self, Origin};
 use calamine::{Data, DataRef, Ods, Reader, SheetType, SheetVisible, Xls, XlsError, Xlsb, Xlsx, XlsxError};
@@ -54,6 +55,9 @@ pub struct Sheet {
     pub merges: Vec<Merge>,
     /// Whether the file has this sheet or sheet-dash made it out of others.
     pub origin: Origin,
+    /// For a column looked up in another sheet: which line of it each row uses. See `Column::owner`.
+    pub owners: Vec<(usize, Vec<u32>)>,
+    pub clashes: Vec<Clash>,
 }
 
 impl Sheet {

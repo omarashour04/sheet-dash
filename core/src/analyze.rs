@@ -30,6 +30,8 @@ pub struct Options {
     pub main: Option<String>,
     /// The category it is split by first.
     pub by: Option<String>,
+    /// Whether to work out what each row is worth from its quantity and price.
+    pub multiply: Option<bool>,
 }
 
 /// One control the "What I assumed" drawer can offer.
@@ -42,6 +44,7 @@ pub enum Fix {
     Agg { column: String, current: Agg },
     DateOrder { column: String, current: DateOrder },
     Totals { keep: bool },
+    Multiply { on: bool },
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -120,6 +123,7 @@ fn explain(origin: &Origin, lang: Lang, out: &mut Vec<Assumption>) {
     let list = |names: &[String]| names.iter().map(|n| isolate(n)).collect::<Vec<_>>().join(lang.pick(", ", "، "));
     match origin {
         Origin::File | Origin::Part => {}
+        Origin::Whole { .. } => out.push(Assumption::new("whole".into(), lang.pick("This sheet looks like several tables, but is read as one.", "تبدو هذه الورقة كأنها عدة جداول، لكنها تُقرأ كجدول واحد.").into(), None)),
         Origin::Together { members, left_out, totals } => {
             let mut text = match lang {
                 Lang::En => format!("{} sheets with the same columns are shown together: {}.", members.len(), list(members)),
@@ -142,12 +146,37 @@ fn explain(origin: &Origin, lang: Lang, out: &mut Vec<Assumption>) {
         Origin::Linked { links, inner, .. } => {
             explain(inner, lang, out);
             for l in links {
+                let (sheet, key) = (isolate(&l.sheet), isolate(&l.key));
+                let brought: Vec<String> = l.words.iter().chain(&l.numbers).cloned().collect();
                 let mut text = match lang {
-                    Lang::En => format!("{} came from {}, matched by {}. Found for {} of {} rows.", list(&l.brought), isolate(&l.sheet), isolate(&l.key), l.matched, l.rows),
-                    Lang::Ar => format!("أُخذ {} من {} بمطابقة {}. وُجد لـ {} من {} من الصفوف.", list(&l.brought), isolate(&l.sheet), isolate(&l.key), ltr(l.matched), ltr(l.rows)),
+                    Lang::En if brought.is_empty() => format!("{sheet} was used to reach another sheet, matched by {key}. Found for {} of {} rows.", l.matched, l.rows),
+                    Lang::Ar if brought.is_empty() => format!("استُخدمت {sheet} للوصول إلى ورقة أخرى بمطابقة {key}. وُجد لـ {} من {} من الصفوف.", ltr(l.matched), ltr(l.rows)),
+                    Lang::En => format!("{} came from {sheet}, matched by {key}. Found for {} of {} rows.", list(&brought), l.matched, l.rows),
+                    Lang::Ar => format!("أُخذ {} من {sheet} بمطابقة {key}. وُجد لـ {} من {} من الصفوف.", list(&brought), ltr(l.matched), ltr(l.rows)),
                 };
-                if l.numbers_left {
-                    text += lang.pick(" Its numbers were left out, because they would be counted more than once.", " لم تُؤخذ أرقامها لأنها ستُحتسب أكثر من مرة.");
+                if l.shared && !l.numbers.is_empty() {
+                    text += &match lang {
+                        Lang::En => format!(" {} counted once for each {key}, not once for each row.", if l.numbers.len() == 1 { format!("{} is", list(&l.numbers)) } else { format!("{} are", list(&l.numbers)) }),
+                        Lang::Ar => format!(" يُحتسب {} مرة واحدة لكل {key}، وليس مرة لكل صف.", list(&l.numbers)),
+                    };
+                }
+                if l.loose > 0 {
+                    text += &match lang {
+                        Lang::En => format!(" In {} of them the ID is written differently, as in C-001 and c001.", l.loose),
+                        Lang::Ar => format!(" في {} منها كُتب رقم التعريف بشكل مختلف، مثل {} و{}.", ltr(l.loose), ltr("C-001"), ltr("c001")),
+                    };
+                }
+                if l.repeats > 0 {
+                    text += &match lang {
+                        Lang::En => format!(" Repeated rows there that say the same thing: {}.", l.repeats),
+                        Lang::Ar => format!(" صفوف مكررة فيها تقول الشيء نفسه: {}.", ltr(l.repeats)),
+                    };
+                }
+                if !l.dates_left.is_empty() {
+                    text += &match lang {
+                        Lang::En => format!(" Left behind, because the charts follow this sheet's own dates: {}.", list(&l.dates_left)),
+                        Lang::Ar => format!(" لم يُؤخذ، لأن المخططات تتبع تواريخ هذه الورقة: {}.", list(&l.dates_left)),
+                    };
                 }
                 out.push(Assumption::new(format!("link:{}", l.sheet), text, None));
             }
@@ -172,6 +201,12 @@ pub fn analyze_in(book: &Book, options: &Options, speak: Speak) -> Result<Analys
     let mut tables: Vec<(f64, usize, Table)> = tables.into_iter().map(|(i, t)| (weight(&t, &book.sheets[i]), i, t)).collect();
     // The sort is stable, so the first of equally good sheets wins.
     tables.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // The ones to be wary of come right after the best of the others.
+    let (sure, wary): (Vec<_>, Vec<_>) = tables.into_iter().partition(|t| !book.sheets[t.1].origin.unsure());
+    let mut sure = sure.into_iter();
+    let mut tables: Vec<(f64, usize, Table)> = sure.next().into_iter().collect();
+    tables.extend(wary);
+    tables.extend(sure);
     let best = tables.first().map_or(0.0, |t| t.0);
     // Once there is a choice to make, every sheet with a real table is offered.
     let special = book.sheets.iter().any(|s| s.origin != Origin::File);
@@ -200,6 +235,14 @@ pub fn analyze_in(book: &Book, options: &Options, speak: Speak) -> Result<Analys
         ));
     }
     explain(&sheet.origin, lang, &mut assumptions);
+    for c in &sheet.clashes {
+        let (from, key, example) = (isolate(&c.sheet), isolate(&c.key), isolate(&c.example));
+        let text = match lang {
+            Lang::En => format!("Nothing was looked up in {from}, because it lists the same {key} more than once with different details, such as {example}."),
+            Lang::Ar => format!("لم يُؤخذ شيء من {from}، لأن فيها {key} نفسه أكثر من مرة بتفاصيل مختلفة، مثل {example}."),
+        };
+        assumptions.push(Assumption::new(format!("clash:{}", c.sheet), text, None));
+    }
     if !table.empty.is_empty() {
         let names: Vec<String> = table.empty.iter().map(|n| isolate(n)).collect();
         let text = match lang {
@@ -258,6 +301,23 @@ pub fn analyze_in(book: &Book, options: &Options, speak: Speak) -> Result<Analys
     let mut profiles: Vec<Profile> = profile::profile(sheet, &table, options, lang, &mut assumptions);
     // The name sheet-dash uses for its own column must stay free.
     profiles.iter_mut().filter(|p| OVERALL.contains(&p.column.name.as_str())).for_each(|p| p.column.name.push_str(" (sheet)"));
+    let product = profile::product(&profiles);
+    let mut wanted = options.clone();
+    if let (Some((q, p)), Some(on)) = (product, options.multiply) {
+        let (units, price) = (isolate(&profiles[q].column.name), isolate(&profiles[p].column.name));
+        let text = match (lang, on) {
+            (Lang::En, true) => format!("{units} times {price} gives what each row is worth. This is only right if that price is what was paid at the time."),
+            (Lang::En, false) => format!("{units} and {price} were not multiplied."),
+            (Lang::Ar, true) => format!("قيمة كل صف هي {units} في {price}. هذا صحيح فقط إذا كان هذا السعر هو المدفوع وقتها."),
+            (Lang::Ar, false) => format!("لم يُضرب {units} في {price}."),
+        };
+        assumptions.push(Assumption::new("multiply".into(), text, Some(Fix::Multiply { on })));
+        if on {
+            let made = profile::multiply(&profiles[q], &profiles[p], lang);
+            wanted.main.get_or_insert(made.column.name.clone());
+            profiles.push(made);
+        }
+    }
     let columns: Vec<ColumnInfo> = profiles
         .iter()
         .map(|p| ColumnInfo {
@@ -279,12 +339,12 @@ pub fn analyze_in(book: &Book, options: &Options, speak: Speak) -> Result<Analys
     let mut dataset = Dataset { rows: table.rows.len(), columns: profiles.into_iter().map(|p| p.column).collect() };
     let title = book.name.rsplit_once('.').map_or(book.name.as_str(), |(stem, _)| stem).to_string();
     let arabic = lang::mostly_arabic(&table.names);
-    let choose::Chosen { mut spec, measures, groups } = choose::choose(&mut dataset, title, &year_only, options, lang, &mut assumptions);
+    let choose::Chosen { mut spec, measures, groups } = choose::choose(&mut dataset, title, &year_only, &wanted, lang, &mut assumptions);
     spec.rtl = lang == Lang::Ar;
     // Arabic sheets and Arabic readers start the week on Saturday.
     spec.saturday = arabic || spec.rtl;
     let rival_sheets: Vec<(usize, &Sheet)> = rival_sheets.into_iter().map(|i| (i, &book.sheets[i])).collect();
-    let questions = ask::questions(&dataset, &spec, &doubts, &measures, &groups, &rival_sheets, table.unnamed_totals, options, lang);
+    let questions = ask::questions(&dataset, &spec, &doubts, &measures, &groups, &rival_sheets, product.filter(|_| options.multiply.is_none()), table.unnamed_totals, options, lang);
     let measures = measures.into_iter().map(|(i, _)| dataset.columns[i].name.clone()).collect();
     let info = TableInfo { sheet: sheet.name.clone(), sheets, header_row, rows: dataset.rows, columns: table.cols.len() };
     Ok(Analysis { dataset, spec, assumptions, columns, table: info, questions, measures })

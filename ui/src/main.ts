@@ -86,7 +86,7 @@ let options: Options = freshOptions();
 let request = 0;
 
 function freshOptions(): Options {
-  return { sheet: null, headerRow: null, kinds: {}, aggs: {}, dateOrders: {}, keepTotals: false, main: null, by: null };
+  return { sheet: null, headerRow: null, kinds: {}, aggs: {}, dateOrders: {}, keepTotals: false, main: null, by: null, multiply: null };
 }
 
 // ---------- light or dark, and motion ----------
@@ -735,6 +735,7 @@ function merge(set: Options) {
   options.keepTotals ||= set.keepTotals;
   options.main = set.main ?? options.main;
   options.by = set.by ?? options.by;
+  options.multiply = set.multiply ?? options.multiply;
 }
 
 // ---------- what I assumed ----------
@@ -781,6 +782,12 @@ function control(fix: Fix): HTMLElement {
     case 'totals': {
       const button = el('button', { type: 'button' }, t(fix.keep ? 'totalsAgain' : 'notTotals'));
       button.onclick = () => void correct((o) => (o.keepTotals = !fix.keep));
+      return button;
+    }
+    case 'multiply': {
+      const button = el('button', { type: 'button' }, t(fix.on ? 'dontMultiply' : 'doMultiply'));
+      // The dashboard may be about the column this adds or takes away.
+      button.onclick = () => void correct((o) => Object.assign(o, { multiply: !fix.on, main: null }));
       return button;
     }
     case 'kind':

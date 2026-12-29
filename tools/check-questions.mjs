@@ -12,6 +12,10 @@ mkdirSync(folder, { recursive: true });
 const rows = Array.from({ length: 60 }, (_, i) => `${((i * 7) % 12) + 1}/${((i * 5) % 12) + 1}/2025,B${i % 3},${100 + ((i * 37) % 800)},${90 + ((i * 53) % 800)},${5 + (i % 40)}`);
 const source = join(folder, 'doubt.csv');
 writeFileSync(source, ['Date,Branch,Revenue,Total Sales,Net', ...rows].join('\n'));
+const lines = Array.from({ length: 60 }, (_, i) => [`Item ${i % 5}`, `B${i % 3}`, (i % 7) + 1, (i % 4) + 10]);
+const worth = lines.reduce((sum, l) => sum + l[2] * l[3], 0);
+const priced = join(folder, 'priced.csv');
+writeFileSync(priced, ['Item,Branch,Quantity,Unit price', ...lines].join('\n'));
 
 let failed = 0;
 const check = (what, ok, detail = '') => {
@@ -20,8 +24,8 @@ const check = (what, ok, detail = '') => {
 };
 
 /** Runs the app on the file until `work` is done. */
-async function session(port, work) {
-  const app = spawn(resolve(exe), [source], {
+async function session(port, work, file = source) {
+  const app = spawn(resolve(exe), [file], {
     env: { ...process.env, SHEETDASH_HOME: join(folder, 'home'), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`, WEBVIEW2_USER_DATA_FOLDER: join(folder, `webview${port}`) },
     stdio: 'ignore',
   });
@@ -82,5 +86,26 @@ await session(9342, async (page) => {
   await page.run("document.querySelector('#ask .quiet').click()");
   check('cancelling goes back to the dashboard', await page.run("!document.getElementById('ask').open && !document.getElementById('board').hidden"));
 });
+await session(
+  9343,
+  async (page) => {
+    check('asks about multiplying first, alone', /^Multiply Quantity by Unit price/.test(await asked(page)) && !(await asked(page)).includes('|'), await asked(page));
+    check('and leaves them alone unless told', (await chosen(page)).startsWith('No, leave them'), await chosen(page));
+    await wait(900);
+    await page.shot(join(folder, 'multiply.png'));
+    await pick(page, 0, 1);
+    await page.run("document.querySelector('#ask .primary').click()");
+    await page.until("document.querySelector('#ask legend').textContent.includes('about')");
+    check('then asks the rest', (await asked(page)).startsWith('What should this dashboard be about?'), await asked(page));
+    await go(page);
+    const kpi = () => page.run("document.querySelector('.kpi').textContent");
+    await page.until(`document.querySelector('.kpi').textContent.includes('${worth.toLocaleString('en-US')}')`);
+    check('shows what the rows are worth', (await about(page)) === 'Quantity × Unit price', `${await about(page)}, ${await kpi()}`);
+    await page.run("document.getElementById('assumed').click(); [...document.querySelectorAll('#drawer button')].find((b) => b.textContent.startsWith('Don')).click()");
+    await page.until("![...document.querySelectorAll('.about option')].some((o) => o.value.includes('×')) && document.querySelector('.kpi').textContent.includes('Quantity')");
+    check('and can be undone from the panel', true, await kpi());
+  },
+  priced,
+);
 console.log(failed ? `${failed} failed` : 'all passed');
 process.exitCode = failed ? 1 : 0;

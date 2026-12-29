@@ -56,11 +56,19 @@ fn sheet_label(sheet: &Sheet, lang: Lang) -> String {
             Lang::En => format!("{} sheets together: {}", members.len(), isolate(&sheet.name)),
             Lang::Ar => format!("الأوراق معًا (عددها {}): {}", ltr(members.len()), isolate(&sheet.name)),
         },
-        Origin::Linked { base, links, .. } => {
+        Origin::Whole { .. } => match lang {
+            Lang::En => format!("{} as one table", isolate(&sheet.name)),
+            Lang::Ar => format!("{} كجدول واحد", isolate(&sheet.name)),
+        },
+        Origin::Linked { base, links, sure, .. } => {
             let from: Vec<String> = links.iter().map(|l| isolate(&l.sheet)).collect();
+            // The weakest link says how much would be missing.
+            let few = links.iter().min_by_key(|l| l.matched).filter(|_| !sure);
             match lang {
-                Lang::En => format!("{} with names from {}", isolate(base), from.join(", ")),
-                Lang::Ar => format!("{} مع الأسماء من {}", isolate(base), from.join("، ")),
+                Lang::En if few.is_some() => format!("{} with details from {} (only {} of {} rows match)", isolate(base), from.join(", "), few.map_or(0, |l| l.matched), few.map_or(0, |l| l.rows)),
+                Lang::Ar if few.is_some() => format!("{} مع التفاصيل من {} (يطابق {} فقط من {} من الصفوف)", isolate(base), from.join("، "), ltr(few.map_or(0, |l| l.matched)), ltr(few.map_or(0, |l| l.rows))),
+                Lang::En => format!("{} with details from {}", isolate(base), from.join(", ")),
+                Lang::Ar => format!("{} مع التفاصيل من {}", isolate(base), from.join("، ")),
             }
         }
         _ => isolate(&sheet.name),
@@ -85,7 +93,7 @@ fn add_or_average(data: &Dataset, cols: &[usize], doubt: &Adding, lang: Lang) ->
     let first = &data.columns[cols[0]];
     // Seeing both results usually settles it. They only fit on the buttons for a single column.
     let result = |agg: Agg| {
-        let (sum, n) = first.nums().iter().filter(|v| v.is_finite()).fold((0.0, 0usize), |(s, n), v| (s + v, n + 1));
+        let (sum, n) = first.counted().fold((0.0, 0usize), |(s, n), v| (s + v, n + 1));
         let value = if agg == Agg::Sum { sum } else { sum / n.max(1) as f64 };
         if cols.len() == 1 { format!(": {}", ltr(fmt::value(value, &first.unit()))) } else { String::new() }
     };
@@ -123,7 +131,7 @@ fn add_or_average(data: &Dataset, cols: &[usize], doubt: &Adding, lang: Lang) ->
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn questions(data: &Dataset, spec: &Spec, doubts: &[Doubt], measures: &[(usize, f64)], groups: &[usize], sheets: &[(usize, &Sheet)], unnamed_totals: usize, options: &Options, lang: Lang) -> Vec<Question> {
+pub(crate) fn questions(data: &Dataset, spec: &Spec, doubts: &[Doubt], measures: &[(usize, f64)], groups: &[usize], sheets: &[(usize, &Sheet)], product: Option<(usize, usize)>, unnamed_totals: usize, options: &Options, lang: Lang) -> Vec<Question> {
     let mut out = Vec::new();
 
     // Asked alone: every other question depends on the sheet.
@@ -133,13 +141,34 @@ pub(crate) fn questions(data: &Dataset, spec: &Spec, doubts: &[Doubt], measures:
             text: lang.pick("Which sheet do you want to see?", "أي ورقة تريد عرضها؟").into(),
             why: match &sheets[0].1.origin {
                 Origin::Together { .. } => lang.pick("Some sheets have the same columns, so they can be read as one.", "بعض الأوراق لها الأعمدة نفسها، فيمكن قراءتها معًا."),
-                Origin::Linked { .. } => lang.pick("Some sheets share an ID, so one can fill in names from another.", "بعض الأوراق تشترك في رقم تعريف، فيمكن لورقة أن تأخذ الأسماء من أخرى."),
+                Origin::Linked { .. } => lang.pick("Some sheets share an ID, so one can fill in details from another.", "بعض الأوراق تشترك في رقم تعريف، فيمكن لورقة أن تأخذ التفاصيل من أخرى."),
+                _ if sheets.iter().any(|s| matches!(s.1.origin, Origin::Linked { sure: false, .. })) => lang.pick("Some sheets share an ID, but many rows found no match.", "بعض الأوراق تشترك في رقم تعريف، لكن صفوفًا كثيرة لم تجد ما يطابقها."),
                 _ if sheets.iter().any(|s| s.1.origin == Origin::Part) => lang.pick("One sheet holds more than one table.", "إحدى الأوراق تحتوي على أكثر من جدول."),
                 _ => lang.pick("Several sheets hold about the same amount of data.", "عدة أوراق تحتوي على كمية متقاربة من البيانات."),
             }
             .into(),
             answered: false,
             choices: sheets.iter().take(MOST_SHEETS).enumerate().map(|(at, (i, sheet))| choice(sheet_label(sheet, lang), at == 0, |o| o.sheet = Some(*i))).collect(),
+        }];
+    }
+
+    // Also asked alone, as the answer adds a column the other questions could be about.
+    if let Some((q, p)) = product {
+        let (units, price) = (&data.columns[q], &data.columns[p]);
+        let worth: f64 = units.nums().iter().zip(price.nums()).map(|(a, b)| a * b).filter(|v| v.is_finite()).sum();
+        let worth = ltr(fmt::value(worth, &price.unit()));
+        return vec![Question {
+            id: "multiply".into(),
+            text: match lang {
+                Lang::En => format!("Multiply {} by {} to get sales?", isolate(&units.name), isolate(&price.name)),
+                Lang::Ar => format!("هل نضرب {} في {} لحساب المبيعات؟", isolate(&units.name), isolate(&price.name)),
+            },
+            why: lang.pick("No column says what each row is worth. This is only right if the price is what was paid at the time.", "لا يوجد عمود يذكر قيمة كل صف. وهذا صحيح فقط إذا كان السعر هو المدفوع وقتها.").into(),
+            answered: false,
+            choices: vec![
+                choice(lang.pick("No, leave them as they are", "لا، اتركهما كما هما"), true, |o| o.multiply = Some(false)),
+                choice(lang.pick(format!("Yes: {worth}"), format!("نعم: {worth}")), false, |o| o.multiply = Some(true)),
+            ],
         }];
     }
 

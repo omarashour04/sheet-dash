@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 /// Shown for empty category cells. Counts in charts, never in insights.
 pub const BLANK: &str = "(blank)";
+/// A row that belongs to nothing in `Column::owner`.
+pub const NO_OWNER: u32 = u32::MAX;
 /// A missing date.
 pub const NO_DATE: i32 = i32::MIN;
 
@@ -70,6 +72,11 @@ pub struct Column {
     /// Currency of a money column, such as "EGP" or "$". Empty when unknown.
     #[serde(default)]
     pub currency: String,
+    /// For a number that belongs to something the rows share, such as a customer's credit limit:
+    /// which one each row is about, `NO_OWNER` when none. It counts once for each, not once a row.
+    /// Empty for ordinary columns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner: Vec<u32>,
     pub data: Values,
 }
 
@@ -82,6 +89,11 @@ impl Column {
             Values::Num(v) => v,
             _ => &[],
         }
+    }
+    /// The values that count: all of them, or one for each owner.
+    pub fn counted(&self) -> impl Iterator<Item = f64> + '_ {
+        let mut seen = std::collections::HashSet::new();
+        self.nums().iter().enumerate().filter(move |(r, v)| v.is_finite() && self.owner.get(*r).is_none_or(|&o| o == NO_OWNER || seen.insert(o))).map(|(_, v)| *v)
     }
     pub fn dates(&self) -> &[i32] {
         match &self.data {

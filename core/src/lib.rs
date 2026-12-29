@@ -26,6 +26,8 @@ mod choose;
 #[cfg(feature = "read")]
 pub mod library;
 #[cfg(feature = "read")]
+mod link;
+#[cfg(feature = "read")]
 pub mod memory;
 #[cfg(feature = "read")]
 pub mod parse;

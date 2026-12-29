@@ -97,7 +97,8 @@ export type Fix =
   | { type: 'kind'; column: string; current: Kind }
   | { type: 'agg'; column: string; current: Agg }
   | { type: 'dateOrder'; column: string; current: DateOrder }
-  | { type: 'totals'; keep: boolean };
+  | { type: 'totals'; keep: boolean }
+  | { type: 'multiply'; on: boolean };
 
 export interface Assumption { id: string; text: string; fix?: Fix }
 
@@ -112,6 +113,8 @@ export interface Options {
   main: string | null;
   /** The category it is split by first. */
   by: string | null;
+  /** Whether to work out what each row is worth from its quantity and price. */
+  multiply: boolean | null;
 }
 
 /** Something Rust was unsure of. `set` holds the corrections an answer makes. */

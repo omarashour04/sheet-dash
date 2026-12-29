@@ -108,6 +108,29 @@ impl Name {
         ["number of", "no of", "no. of", "num of", "# of", "count of", "عدد"].iter().any(|p| self.lower.contains(p))
     }
 
+    pub(crate) fn is_phone(&self) -> bool {
+        self.has(PHONE)
+    }
+
+    pub(crate) fn is_year(&self) -> bool {
+        self.has(YEAR)
+    }
+
+    /// Whether it uses a word that headers use.
+    pub(crate) fn is_familiar(&self) -> bool {
+        [PHONE, ID, COUNT, PRICE, MONEY, TOTAL, WEAK_MONEY, MEAN, AVERAGED, PERCENT, YEAR, DATE, PLACE].iter().any(|hints| self.has(hints))
+    }
+
+    /// A price for one, not a balance or a cost.
+    pub(crate) fn is_price(&self) -> bool {
+        self.has(&["price", "سعر"])
+    }
+
+    /// Something bought or sold by the piece, not how much is left of it.
+    pub(crate) fn is_quantity(&self) -> bool {
+        self.has(&["qty", "quantity", "unit", "piece", "sold", "كميه", "قطع"]) && !self.has(LEVEL) && !self.for_one()
+    }
+
     pub(crate) fn is_identifier(&self) -> bool {
         !self.counts_things() && (self.has(ID) || self.lower.contains('#'))
     }
@@ -462,7 +485,11 @@ pub(crate) fn profile(sheet: &Sheet, table: &Table, options: &Options, lang: Lan
         .zip(&table.names)
         .map(|(&col, name)| {
             let cells: Vec<&Cell> = table.rows.iter().map(|&r| sheet.cell(r, col)).collect();
-            column(name, &cells, options, lang, out)
+            let mut p = column(name, &cells, options, lang, out);
+            if let (Values::Num(_), Some((_, owners))) = (&p.column.data, sheet.owners.iter().find(|o| o.0 == col)) {
+                p.column.owner = table.rows.iter().map(|&r| owners.get(r).copied().unwrap_or(NO_OWNER)).collect();
+            }
+            p
         })
         .collect();
     separate_currency(&mut profiles, options, lang, out);
@@ -487,6 +514,8 @@ fn settle(profiles: &mut [Profile], lang: Lang, out: &mut Vec<Assumption>) {
         }
         if p.adding.why != CHOSEN {
             let a = &mut p.adding;
+            // A looked-up level is one per customer or product, whatever the dates of the rows.
+            let dated = dated && p.column.owner.is_empty();
             if header.has(LEVEL) && !header.has(MOVED) && !header.for_one() {
                 if a.agg == Agg::Sum && dated {
                     *a = Adding { agg: Agg::Average, why: "it looks like how much there was at one moment, and the sheet covers several dates", sure: false };
@@ -546,7 +575,7 @@ fn column(name: &str, cells: &[&Cell], options: &Options, lang: Lang, out: &mut 
     };
 
     let mut p = Profile {
-        column: Column { name: name.to_string(), kind: g.kind, agg: how.agg, currency: String::new(), data: Values::Text },
+        column: Column { name: name.to_string(), kind: g.kind, agg: how.agg, currency: String::new(), owner: Vec::new(), data: Values::Text },
         confidence: g.confidence,
         reasons: g.reasons,
         adding: how,
@@ -708,6 +737,40 @@ fn kind_words(kind: Kind, lang: Lang) -> &'static str {
         Kind::Text => ("free text", "نص حر"),
     };
     lang.pick(en, ar)
+}
+
+/// The quantity and the price of a sheet that has one of each and no column for what they come to.
+pub(crate) fn product(profiles: &[Profile]) -> Option<(usize, usize)> {
+    let only = |good: &dyn Fn(&Profile, &Name) -> bool| {
+        let mut found = profiles.iter().enumerate().filter(|(_, p)| good(p, &Name::new(&p.column.name))).map(|(i, _)| i);
+        found.next().filter(|_| found.next().is_none())
+    };
+    if profiles.iter().any(|p| p.column.kind == Kind::Money && p.column.agg == Agg::Sum && p.column.owner.is_empty()) {
+        return None;
+    }
+    let units = only(&|p, name| p.column.kind == Kind::Number && p.column.agg == Agg::Sum && p.column.owner.is_empty() && name.is_quantity())?;
+    let price = only(&|p, name| p.column.kind == Kind::Money && p.column.agg == Agg::Average && name.is_price() && !name.has(MEAN))?;
+    Some((units, price))
+}
+
+/// What each row is worth.
+pub(crate) fn multiply(units: &Profile, price: &Profile, lang: Lang) -> Profile {
+    let values = units.column.nums().iter().zip(price.column.nums()).map(|(a, b)| a * b).collect();
+    Profile {
+        column: Column {
+            name: format!("{} × {}", units.column.name, price.column.name),
+            kind: Kind::Money,
+            agg: Agg::Sum,
+            currency: price.column.currency.clone(),
+            owner: Vec::new(),
+            data: Values::Num(values),
+        },
+        confidence: 1.0,
+        reasons: vec![lang.pick("you asked for it", "أنت طلبته").into()],
+        adding: Adding { agg: Agg::Sum, why: CHOSEN, sure: true },
+        unclear_date: None,
+        year_only: false,
+    }
 }
 
 /// A "Currency" column says what each row's money is in.

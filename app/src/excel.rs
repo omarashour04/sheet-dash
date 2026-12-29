@@ -153,7 +153,7 @@ fn chart_sheet(sheet: &mut Worksheet, name: &str, view: &ChartView, lang: Lang, 
     Ok(())
 }
 
-fn data_sheet(sheet: &mut Worksheet, data: &Dataset) -> Result<(), XlsxError> {
+fn data_sheet(sheet: &mut Worksheet, data: &Dataset, lang: Lang) -> Result<(), XlsxError> {
     let bold = Format::new().set_bold();
     let date = Format::new().set_num_format("yyyy-mm-dd");
     let rows = data.rows.min(MOST_ROWS);
@@ -163,7 +163,13 @@ fn data_sheet(sheet: &mut Worksheet, data: &Dataset) -> Result<(), XlsxError> {
         if matches!(column.data, Values::Text) {
             continue;
         }
-        sheet.write_string_with_format(0, col, &column.name, &bold)?;
+        // A customer's own number is on every one of their rows, so adding this column up would be wrong.
+        let name = match lang {
+            _ if column.owner.is_empty() => column.name.clone(),
+            Lang::En => format!("{} (repeated, don't add up)", column.name),
+            Lang::Ar => format!("{} (مكرر، لا تجمعه)", column.name),
+        };
+        sheet.write_string_with_format(0, col, name, &bold)?;
         match &column.data {
             Values::Num(values) => {
                 let format = number_format(&column.unit(), values.iter().copied());
@@ -212,7 +218,7 @@ pub fn write(target: &Path, data: &Dataset, spec: &Spec, view: &View, assumption
         let (rows, _) = export::used_only(data, spec);
         let sheet = book.add_worksheet().set_right_to_left(spec.rtl);
         sheet.set_name(sheet_name(lang.pick("Data", "البيانات"), &mut used))?;
-        data_sheet(sheet, &rows)?;
+        data_sheet(sheet, &rows, lang)?;
         book.save(target)
     };
     build().map_err(|e| format!("{} {e}", lang.pick("Couldn't save the file:", "تعذّر حفظ الملف:")))

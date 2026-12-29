@@ -57,9 +57,10 @@ pub fn menu(data: &Dataset, spec: &Spec) -> Menu {
     Menu { measures, groups, date: spec.date.filter(|_| spec.step.is_some()) }
 }
 
-/// Whether the values can be shown as parts of a whole: counts, or sums with nothing negative.
+/// Whether the values can be shown as parts of a whole: counts, or sums with nothing negative and
+/// nothing shared, as one customer can be in several parts.
 pub(crate) fn additive(data: &Dataset, y: Option<usize>, agg: Agg) -> bool {
-    y.and_then(|y| data.columns.get(y)).is_none_or(|c| agg == Agg::Sum && c.nums().iter().all(|v| !(*v < 0.0)))
+    y.and_then(|y| data.columns.get(y)).is_none_or(|c| agg == Agg::Sum && c.owner.is_empty() && c.nums().iter().all(|v| !(*v < 0.0)))
 }
 
 /// The ways a chart can be drawn, the usual one first.
@@ -155,8 +156,8 @@ mod tests {
     use super::*;
 
     fn data() -> (Dataset, Spec) {
-        let num = |name: &str, kind, agg| Column { name: name.into(), kind, agg, currency: String::new(), data: Values::Num(vec![1.0, 2.0, 3.0]) };
-        let cat = Column { name: "City".into(), kind: Kind::Place, agg: Agg::Sum, currency: String::new(), data: Values::Cat { words: vec!["a".into(), "b".into()], codes: vec![0, 1, 0] } };
+        let num = |name: &str, kind, agg| Column { name: name.into(), kind, agg, currency: String::new(), owner: Vec::new(), data: Values::Num(vec![1.0, 2.0, 3.0]) };
+        let cat = Column { name: "City".into(), kind: Kind::Place, agg: Agg::Sum, currency: String::new(), owner: Vec::new(), data: Values::Cat { words: vec!["a".into(), "b".into()], codes: vec![0, 1, 0] } };
         let id = num("Order ID", Kind::Id, Agg::Sum);
         let columns = vec![num("Sales", Kind::Money, Agg::Sum), num("Rate", Kind::Percent, Agg::Average), cat, id];
         (Dataset { rows: 3, columns }, Spec::default())

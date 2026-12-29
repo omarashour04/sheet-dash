@@ -58,7 +58,9 @@ fn measure_score(column: &Column, rows: usize) -> f64 {
     let mostly = present(column) as f64 / rows.max(1) as f64;
     let flat = if distinct(column) < 2 { 60.0 } else { 0.0 };
     let worked_out = if OVERALL.contains(&column.name.as_str()) { 45.0 } else { 0.0 };
-    base + if headline { 20.0 } else { 0.0 } + mostly * 10.0 + worked_out - flat
+    // What came with a customer or product is rarely what the rows themselves are about.
+    let borrowed = if column.owner.is_empty() { 0.0 } else { 65.0 };
+    base - borrowed + if headline { 20.0 } else { 0.0 } + mostly * 10.0 + worked_out - flat
 }
 
 /// How well a column splits the rows into groups.
@@ -113,7 +115,7 @@ fn similar_columns(data: &Dataset) -> Vec<usize> {
                 .columns
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| c.kind == kind && c.agg == agg && c.currency == *currency && !mentions(&c.name, &summary) && distinct(c) > 1)
+                .filter(|(_, c)| c.owner.is_empty() && c.kind == kind && c.agg == agg && c.currency == *currency && !mentions(&c.name, &summary) && distinct(c) > 1)
                 .filter_map(|(i, c)| {
                     let (min, max) = c.nums().iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
                     (max > 0.0).then_some((i, min, max))
@@ -161,7 +163,7 @@ fn add_overall(data: &mut Dataset, group: &[usize], lang: Lang, out: &mut Vec<As
         .collect();
     let names: Vec<String> = group.iter().map(|&i| isolate(&data.columns[i].name)).collect();
     let name = lang.pick(OVERALL[0], OVERALL[1]);
-    let column = Column { name: name.into(), kind: first.kind, agg: Agg::Average, currency: first.currency.clone(), data: Values::Num(values) };
+    let column = Column { name: name.into(), kind: first.kind, agg: Agg::Average, currency: first.currency.clone(), owner: Vec::new(), data: Values::Num(values) };
     data.columns.push(column);
     let text = match lang {
         Lang::En => format!("\"{name}\" is each row's average of {}.", list(&names, lang)),
@@ -227,7 +229,7 @@ fn chart(kind: ChartKind, x: Option<usize>, y: Option<usize>, data: &Dataset) ->
 
 /// Columns that can be summed or stacked into shares: counts and sums with nothing negative.
 fn additive(data: &Dataset, measure: Option<usize>) -> bool {
-    measure.is_none_or(|m| data.columns[m].agg == Agg::Sum && data.columns[m].nums().iter().all(|v| !(*v < 0.0)))
+    measure.is_none_or(|m| data.columns[m].agg == Agg::Sum && data.columns[m].owner.is_empty() && data.columns[m].nums().iter().all(|v| !(*v < 0.0)))
 }
 
 pub(crate) struct Chosen {
@@ -291,7 +293,7 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], opt
         kpis.push(Kpi::Measure { col: m });
     }
     kpis.push(Kpi::Rows);
-    if let Some(m) = primary.filter(|&m| data.columns[m].agg == Agg::Sum) {
+    if let Some(m) = primary.filter(|&m| data.columns[m].agg == Agg::Sum && data.columns[m].owner.is_empty()) {
         kpis.push(Kpi::PerRow { col: m });
     }
     // An ID that repeats counts something real, such as orders spread over several lines.
@@ -360,7 +362,7 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], opt
     }
     // The most strongly linked pair of measures.
     let mut pair: Option<(f64, usize, usize)> = None;
-    let plain: Vec<usize> = measures.iter().copied().filter(|&m| !OVERALL.contains(&data.columns[m].name.as_str()) && distinct(&data.columns[m]) > 10).take(6).collect();
+    let plain: Vec<usize> = measures.iter().copied().filter(|&m| data.columns[m].owner.is_empty() && !OVERALL.contains(&data.columns[m].name.as_str()) && distinct(&data.columns[m]) > 10).take(6).collect();
     for (i, &a) in plain.iter().enumerate() {
         for &b in &plain[i + 1..] {
             let (xs, ys) = (data.columns[a].nums(), data.columns[b].nums());
