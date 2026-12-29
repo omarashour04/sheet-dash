@@ -223,3 +223,40 @@ pub fn write(target: &Path, data: &Dataset, spec: &Spec, view: &View, assumption
     };
     build().map_err(|e| format!("{} {e}", lang.pick("Couldn't save the file:", "تعذّر حفظ الملف:")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheetdash_core::{analyze, open, query, Filters, Options};
+
+    #[test]
+    fn a_looked_up_number_is_marked_as_repeated() {
+        let path = |what: &str| std::env::temp_dir().join(format!("sheetdash-excel-{what}-{}.xlsx", std::process::id()));
+        let (source, saved) = (path("in"), path("out"));
+        let mut book = Workbook::new();
+        let orders = book.add_worksheet().set_name("Orders").unwrap();
+        orders.write_row(0, 0, ["Customer ID", "Amount"]).unwrap();
+        for i in 0..40u32 {
+            orders.write_string(i + 1, 0, format!("C{}", i % 4)).unwrap();
+            orders.write_number(i + 1, 1, 10 + i).unwrap();
+        }
+        let customers = book.add_worksheet().set_name("Customers").unwrap();
+        customers.write_row(0, 0, ["Customer ID", "City", "Credit limit"]).unwrap();
+        for i in 0..4u32 {
+            customers.write_row(i + 1, 0, [format!("C{i}"), format!("City {}", i % 2)]).unwrap();
+            customers.write_number(i + 1, 2, 100 * (i + 1)).unwrap();
+        }
+        book.save(&source).unwrap();
+
+        let a = analyze(&open(&source).unwrap(), &Options::default()).unwrap();
+        let view = query(&a.dataset, &a.spec, &Filters::default());
+        write(&saved, &a.dataset, &a.spec, &view, &a.assumptions, &[]).unwrap();
+        let read = open(&saved).unwrap();
+        [&source, &saved].into_iter().for_each(|p| std::fs::remove_file(p).unwrap());
+
+        let data = read.sheets.iter().find(|s| s.name == "Data").unwrap();
+        assert_eq!(data.rows.len(), 41);
+        let header = format!("{:?}", data.rows[0]);
+        assert!(header.contains("Credit limit (repeated, don't add up)") && header.contains("\"Amount\""), "{header}");
+    }
+}
