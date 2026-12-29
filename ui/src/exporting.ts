@@ -1,4 +1,5 @@
-// The Export window: which kind of file, and how sharp or how large.
+// The Export window: which kind of file, how sharp or how large, and the QR code that sends it to a phone.
+import type { Link } from './backend';
 import { lang, t, type Word } from './i18n';
 
 export type Format = 'html' | 'pdf' | 'png' | 'jpg' | 'pptx' | 'xlsx';
@@ -15,6 +16,16 @@ const FORMATS: [Format, Word, Word][] = [
   ['html', 'fmtHtml', 'htmlText'],
 ];
 
+/** The kinds a phone can open. PowerPoint and Excel stay on the PC. */
+const FOR_PHONE: Format[] = ['html', 'pdf', 'png', 'jpg'];
+
+const make = <K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = '') => {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text) node.textContent = text;
+  return node;
+};
+
 function remembered(): Choice {
   try {
     const kept = JSON.parse(localStorage.getItem('export') ?? '') as Choice;
@@ -25,17 +36,10 @@ function remembered(): Choice {
   return { format: 'pdf', scale: 2, paper: 'a4' };
 }
 
-/** Shows the window in `dialog`. Calls `go` if the user asks for the file. */
-export function askExport(dialog: HTMLDialogElement, columns: string[], go: (choice: Choice) => void) {
+/** Shows the window in `dialog`. Calls `go` if the user asks for the file, or for a QR code of it. */
+export function askExport(dialog: HTMLDialogElement, columns: string[], go: (choice: Choice, toPhone: boolean) => void) {
   const choice = remembered();
   const list = columns.join(lang() === 'ar' ? '، ' : ', ');
-
-  const make = <K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = '') => {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text) node.textContent = text;
-    return node;
-  };
 
   const form = make('form');
   form.method = 'dialog';
@@ -65,7 +69,12 @@ export function askExport(dialog: HTMLDialogElement, columns: string[], go: (cho
     return field;
   };
 
+  const phone = make('button', '', t('qrButton'));
+  phone.value = 'phone';
+
   const update = () => {
+    phone.disabled = !FOR_PHONE.includes(choice.format);
+    phone.title = phone.disabled ? t('qrKinds') : '';
     const text = FORMATS.find(([f]) => f === choice.format)![2];
     about.textContent = t(text, list);
     if (choice.format === 'pdf') {
@@ -96,20 +105,58 @@ export function askExport(dialog: HTMLDialogElement, columns: string[], go: (cho
   const yes = make('button', 'primary', t('chooseWhere'));
   yes.value = 'yes';
   const end = make('div', 'end');
-  end.append(cancel, yes);
+  end.append(cancel, phone, yes);
 
   form.append(title, formats, about, options, end);
   dialog.replaceChildren(form);
   update();
   dialog.returnValue = 'no';
   dialog.onclose = () => {
-    if (dialog.returnValue !== 'yes') return;
+    if (dialog.returnValue !== 'yes' && dialog.returnValue !== 'phone') return;
     try {
       localStorage.setItem('export', JSON.stringify(choice));
     } catch {
       // Only means the choice isn't remembered.
     }
-    go(choice);
+    go(choice, dialog.returnValue === 'phone');
+  };
+  dialog.showModal();
+}
+
+/** Black on white whatever the theme, with four quiet squares all round: what phones read best. */
+function drawCode(rows: string[]): SVGSVGElement {
+  const shape = (name: string, attributes: Record<string, string>) => {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', name);
+    for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+    return node;
+  };
+  const size = String(rows.length + 8);
+  const svg = shape('svg', { viewBox: `0 0 ${size} ${size}`, class: 'qr', 'shape-rendering': 'crispEdges', role: 'img', 'aria-label': t('qrTitle') }) as SVGSVGElement;
+  const d = rows.map((row, y) => [...row].map((dark, x) => (dark === '1' ? `M${x + 4} ${y + 4}h1v1h-1z` : '')).join('')).join('');
+  svg.append(shape('rect', { width: size, height: size, fill: '#fff' }), shape('path', { d, fill: '#000' }));
+  return svg;
+}
+
+/** The QR code of a shared export. `closed` runs when the window goes, which ends the link. */
+export function showLink(dialog: HTMLDialogElement, link: Link, holdsRows: boolean, closed: () => void) {
+  const title = make('h2', '', t('qrTitle'));
+  title.id = 'export-title';
+  const code = drawCode(link.qr);
+  const address = make('p', 'qr-address', link.url);
+  address.dir = 'ltr';
+  const notes = [t('qrSame'), t('qrWho', link.minutes), ...(holdsRows ? [t('qrRows')] : []), t('qrBlocked')];
+  const done = make('button', 'primary', t('close'));
+  done.onclick = () => dialog.close();
+  const end = make('div', 'end');
+  end.append(done);
+  dialog.replaceChildren(title, code, address, ...notes.map((note) => make('p', 'qr-note', note)), end);
+  const expiry = setTimeout(() => {
+    code.replaceWith(make('p', 'qr-gone', t('qrClosed')));
+    address.remove();
+  }, link.minutes * 60_000);
+  dialog.onclose = () => {
+    clearTimeout(expiry);
+    closed();
   };
   dialog.showModal();
 }

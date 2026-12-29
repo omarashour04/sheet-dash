@@ -14,6 +14,9 @@ export interface Job {
   colours: string[];
 }
 
+/** A link a phone on the same Wi-Fi can open: the address, its QR code as rows of 0s and 1s, and how long it lasts. */
+export interface Link { url: string; qr: string[]; minutes: number }
+
 export interface Host {
   pick(): Promise<string | null>;
   load(path: string): Promise<Dashboard>;
@@ -26,6 +29,9 @@ export interface Host {
   emulate(size: [number, number, number] | null): Promise<void>;
   /** Writes the chosen export and says where it went. */
   writeExport(job: Job): Promise<string>;
+  /** Makes a web page, PDF or picture and answers for it on the local network. */
+  share(format: Format, job: Job): Promise<Link>;
+  stopShare(): Promise<void>;
   initialFile(): Promise<string | null>;
   onDrag(handler: (over: boolean, path: string | null) => void): void;
   themes(): Promise<Themes>;
@@ -61,6 +67,8 @@ export function appBackend(): Backend {
       chooseExport: (format) => invoke<string | null>('choose_export', { format }),
       emulate: (size) => invoke<void>('emulate', { size }),
       writeExport: (job) => invoke<string>('write_export', { job }),
+      share: (format, job) => invoke<Link>('share', { format, job }),
+      stopShare: () => invoke<void>('stop_share'),
       initialFile: () => invoke<string | null>('initial_file'),
       themes: () => invoke<Themes>('themes', { lang: lang() }),
       useTheme: (id) => invoke<void>('use_theme', { id }),

@@ -4,7 +4,7 @@ import pkg from '../package.json';
 import { appBackend, exportBackend, type Backend, type Job } from './backend';
 import * as charts from './charts';
 import { editor, fresh } from './editor';
-import { askExport, type Choice, type Format } from './exporting';
+import { askExport, showLink, type Choice, type Format } from './exporting';
 import { History, type Step } from './history';
 import * as format from './format';
 import { lang, phrase, setLanguage, systemLanguage, t, type Word } from './i18n';
@@ -959,6 +959,7 @@ async function load(path: string) {
   $('error').hidden = true;
   toggleDrawer(false);
   edit(null);
+  $<HTMLDialogElement>('export-window').close();
   const name = path.split(/[\\/]/).pop() ?? path;
   const where = dash ? $('busy') : $('reading');
   closeSettings();
@@ -1041,7 +1042,7 @@ function parts(format: Format): [number, number, number, number][] {
 }
 
 /** Lays the dashboard out for pictures, has Rust take them, and puts the window back. */
-async function pictured(job: Job, choice: Choice): Promise<string> {
+async function pictured<T>(job: Job, choice: Choice, send: (job: Job) => Promise<T>): Promise<T> {
   const host = backend.host!;
   const at = $('main').scrollTop;
   edit(null);
@@ -1059,7 +1060,7 @@ async function pictured(job: Job, choice: Choice): Promise<string> {
     await pause(150);
     cards.forEach((c) => c.chart?.resize());
     await pause(350);
-    return await host.writeExport({ ...job, parts: parts(choice.format) });
+    return await send({ ...job, parts: parts(choice.format) });
   } finally {
     capturing = false;
     document.body.classList.remove('capture', 'unfiltered');
@@ -1070,16 +1071,41 @@ async function pictured(job: Job, choice: Choice): Promise<string> {
   }
 }
 
+function exportJob(choice: Choice): Job {
+  return { parts: [], paper: choice.paper, background: paperColour(), filters, colours: charts.readTheme().series };
+}
+
 async function runExport(choice: Choice) {
   const host = backend.host!;
   try {
     if (!(await host.chooseExport(choice.format))) return;
     status('saving');
-    const job: Job = { parts: [], paper: choice.paper, background: paperColour(), filters, colours: charts.readTheme().series };
+    const job = exportJob(choice);
     const data = choice.format === 'html' || choice.format === 'xlsx';
-    const path = data ? await host.writeExport(job) : await pictured(job, choice);
+    const send = (job: Job) => host.writeExport(job);
+    const path = data ? await send(job) : await pictured(job, choice, send);
     notice('');
     status('savedTo', path);
+  } catch (e) {
+    status(null);
+    notice(String(e));
+  }
+}
+
+/** Makes the export for a phone and shows the QR code that fetches it. */
+async function runShare(choice: Choice) {
+  const host = backend.host!;
+  const mine = request;
+  try {
+    status('preparing');
+    const job = exportJob(choice);
+    const send = (job: Job) => host.share(choice.format, job);
+    const link = choice.format === 'html' ? await send(job) : await pictured(job, choice, send);
+    // Another file was dropped in meanwhile: this one's link isn't wanted.
+    if (mine !== request) return void host.stopShare();
+    notice('');
+    status(null);
+    showLink($<HTMLDialogElement>('export-window'), link, choice.format === 'html', () => void host.stopShare());
   } catch (e) {
     status(null);
     notice(String(e));
@@ -1169,7 +1195,7 @@ $('assumed').onclick = () => {
 };
 $('open').onclick = () => void pick();
 $('choose').onclick = () => void pick();
-$('export').onclick = () => askExport($<HTMLDialogElement>('export-window'), dash?.exportColumns ?? [], (choice) => void runExport(choice));
+$('export').onclick = () => askExport($<HTMLDialogElement>('export-window'), dash?.exportColumns ?? [], (choice, toPhone) => void (toPhone ? runShare(choice) : runExport(choice)));
 $('notice').onclick = () => notice('');
 $('undo').onclick = () => void steps.undo();
 $('redo').onclick = () => void steps.redo();

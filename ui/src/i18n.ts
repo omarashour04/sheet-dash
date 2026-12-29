@@ -114,6 +114,21 @@ const WORDS = {
   saving: ['Saving…', 'جارٍ الحفظ…'],
   chooseWhere: ['Choose where to save', 'اختر مكان الحفظ'],
   savedTo: ['Saved {0}', 'تم الحفظ: {0}'],
+  preparing: ['Preparing…', 'جارٍ التجهيز…'],
+  qrButton: ['QR code for phone', 'رمز QR للهاتف'],
+  qrKinds: ['For a web page, PDF or picture', 'لصفحة الويب وPDF والصور فقط'],
+  qrTitle: ['Scan with your phone', 'امسح الرمز بهاتفك'],
+  qrSame: ['Your phone must be on the same Wi-Fi as this PC. Nothing goes to the internet.', 'يجب أن يكون هاتفك على شبكة الواي فاي نفسها. لا يُرسل شيء إلى الإنترنت.'],
+  qrWho: [
+    'The link works while this window is open, for {0} minutes at most. Anyone on this Wi-Fi who has it can open the file.',
+    'يعمل الرابط ما دامت هذه النافذة مفتوحة، ولمدة {0} دقائق على الأكثر. يستطيع أي شخص على هذه الشبكة لديه الرابط فتح الملف.',
+  ],
+  qrRows: ['This web page holds every row of your data.', 'تحتوي صفحة الويب هذه على كل صفوف بياناتك.'],
+  qrBlocked: [
+    'Phone can’t open it? Allow sheet-dash through Windows Firewall, for public networks too if Windows calls this Wi-Fi public.',
+    'لا يفتح على الهاتف؟ اسمح لـ sheet-dash في جدار حماية Windows، وللشبكات العامة أيضًا إذا كان Windows يعدّ هذه الشبكة عامة.',
+  ],
+  qrClosed: ['The link has closed. Make a new code from Export.', 'أُغلق الرابط. أنشئ رمزًا جديدًا من زر التصدير.'],
 
   // Settings
   back: ['Back', 'رجوع'],

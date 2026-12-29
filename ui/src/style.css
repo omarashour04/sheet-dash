@@ -214,7 +214,12 @@ dialog { border: 4px solid var(--edge); padding: 24px; width: min(520px, 92vw); 
 dialog::backdrop { background: rgb(12 24 30 / .65); }
 dialog h2 { font-size: 20px; margin-bottom: 10px; }
 dialog p { overflow-wrap: anywhere; }
-.end { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.end { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.end button:disabled { opacity: .45; cursor: default; }
+.qr { display: block; width: min(260px, 100%); margin: 4px auto 10px; }
+.qr-address { margin: 0 0 12px; text-align: center; font: 13px ui-monospace, Consolas, monospace; user-select: text; }
+.qr-note { margin: 6px 0 0; color: var(--soft); font-size: 14px; }
+.qr-gone { padding: 40px 0; text-align: center; font-weight: 700; }
 .formats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
 .formats label { display: flex; gap: 10px; align-items: center; padding: 9px 12px; border: 2px solid var(--rule); cursor: pointer; font-weight: 600; }
 .formats label:has(input:checked) { border-color: var(--press); background: var(--ground); }

@@ -1,8 +1,8 @@
 //! Everything the Export button can make. The place is chosen in a dialog opened here, so the page
 //! never names a file to write.
 
-use crate::{capture, excel, pdf, pptx, Current, TEMPLATE};
-use serde::Deserialize;
+use crate::{capture, excel, pdf, pptx, share, Current, Open, TEMPLATE};
+use serde::{Deserialize, Serialize};
 use sheetdash_core::{export, library, query, Filters, Lang};
 use std::path::Path;
 use tauri::{State, WebviewWindow};
@@ -39,6 +39,17 @@ impl Format {
             Format::Xlsx => "Excel",
         }
     }
+
+    /// What a phone is told it is getting; nothing for the kinds only a PC is offered.
+    fn mime(self) -> Option<&'static str> {
+        match self {
+            Format::Html => Some("text/html; charset=utf-8"),
+            Format::Pdf => Some("application/pdf"),
+            Format::Png => Some("image/png"),
+            Format::Jpg => Some("image/jpeg"),
+            Format::Pptx | Format::Xlsx => None,
+        }
+    }
 }
 
 /// What the page tells about the export it prepared.
@@ -65,13 +76,18 @@ fn failed(lang: Lang, e: impl std::fmt::Display) -> String {
     format!("{} {e}", lang.pick("Couldn't save the file:", "تعذّر حفظ الملف:"))
 }
 
+fn file_name(open: &Open, format: Format) -> String {
+    let spec = &open.analysis.spec;
+    format!("{} {}.{}", spec.title, spec.lang.pick("dashboard", "لوحة المعلومات"), format.extension())
+}
+
 /// Asks where to save. Null when the user cancels.
 #[tauri::command]
 pub async fn choose_export(window: WebviewWindow, current: State<'_, Current>, format: Format) -> Result<Option<String>, String> {
     let open = current.get()?;
     let lang = open.analysis.spec.lang;
     let chosen = crate::worker(move || {
-        let name = format!("{} {}.{}", open.analysis.spec.title, lang.pick("dashboard", "لوحة المعلومات"), format.extension());
+        let name = file_name(&open, format);
         let mut dialog = rfd::FileDialog::new()
             .set_parent(&window)
             .set_title(lang.pick("Save the dashboard", "حفظ لوحة المعلومات"))
@@ -105,6 +121,29 @@ fn pictures(window: &WebviewWindow, parts: &[[f64; 4]], jpeg: bool) -> Result<Ve
     parts.iter().map(|&part| capture::picture(window, part, jpeg)).collect()
 }
 
+/// The kinds that are one file, made in memory: to be saved, or sent to a phone.
+fn make(window: &WebviewWindow, open: &Open, format: Format, job: &Job) -> Result<Vec<u8>, String> {
+    let a = &open.analysis;
+    let lang = a.spec.lang;
+    let taken = |parts: &[[f64; 4]], jpeg: bool| pictures(window, parts, jpeg).map_err(|e| failed(lang, e));
+    match format {
+        Format::Html => {
+            let colours = library::current(&library::home());
+            Ok(export::page(TEMPLATE, &a.dataset, &a.spec, &a.assumptions, Some(&colours)).into_bytes())
+        }
+        Format::Png | Format::Jpg => Ok(taken(&job.parts[..job.parts.len().min(1)], format == Format::Jpg)?.remove(0)),
+        Format::Pdf => {
+            let paper = match job.paper.as_str() {
+                "a3" => pdf::Paper::A3,
+                "long" => pdf::Paper::Long,
+                _ => pdf::Paper::A4,
+            };
+            pdf::build(&taken(&job.parts, true)?, paper, job.background).ok_or_else(|| failed(lang, "the pictures couldn't be read"))
+        }
+        Format::Pptx | Format::Xlsx => Err(failed(lang, "this kind is written straight to a file")),
+    }
+}
+
 /// Writes the file chosen by `choose_export` and says where it went.
 #[tauri::command]
 pub async fn write_export(window: WebviewWindow, current: State<'_, Current>, job: Job) -> Result<String, String> {
@@ -116,29 +155,10 @@ pub async fn write_export(window: WebviewWindow, current: State<'_, Current>, jo
     crate::worker(move || {
         let a = &open.analysis;
         crate::never_the_source(&open.path, &target, lang)?;
-        let write = |bytes: &[u8]| std::fs::write(&target, bytes).map_err(|e| failed(lang, e));
         match format {
-            Format::Html => {
-                let colours = library::current(&library::home());
-                write(export::page(TEMPLATE, &a.dataset, &a.spec, &a.assumptions, Some(&colours)).as_bytes())?;
-            }
             Format::Xlsx => {
                 let view = query(&a.dataset, &a.spec, &job.filters);
                 excel::write(&target, &a.dataset, &a.spec, &view, &a.assumptions, &job.colours)?;
-            }
-            Format::Png | Format::Jpg => {
-                let taken = pictures(&window, &job.parts[..job.parts.len().min(1)], format == Format::Jpg).map_err(|e| failed(lang, e))?;
-                write(&taken[0])?;
-            }
-            Format::Pdf => {
-                let taken = pictures(&window, &job.parts, true).map_err(|e| failed(lang, e))?;
-                let paper = match job.paper.as_str() {
-                    "a3" => pdf::Paper::A3,
-                    "long" => pdf::Paper::Long,
-                    _ => pdf::Paper::A4,
-                };
-                let document = pdf::build(&taken, paper, job.background).ok_or_else(|| failed(lang, "the pictures couldn't be read"))?;
-                write(&document)?;
             }
             Format::Pptx => {
                 let taken = pictures(&window, &job.parts, false).map_err(|e| failed(lang, e))?;
@@ -149,10 +169,46 @@ pub async fn write_export(window: WebviewWindow, current: State<'_, Current>, jo
                     .ok_or_else(|| failed(lang, "the pictures couldn't be read"))?;
                 pptx::write(&target, &a.spec.title, a.spec.rtl, job.background, &slides).map_err(|e| failed(lang, e))?;
             }
+            _ => std::fs::write(&target, make(&window, &open, format, &job)?).map_err(|e| failed(lang, e))?,
         }
         Ok(display(&target))
     })
     .await
+}
+
+/// A link a phone on the same Wi-Fi can open, and its QR code.
+#[derive(Serialize)]
+pub struct Link {
+    url: String,
+    qr: Vec<String>,
+    minutes: u64,
+}
+
+/// Makes the export in memory and answers for it on the local network until `stop_share`.
+#[tauri::command]
+pub async fn share(window: WebviewWindow, current: State<'_, Current>, format: Format, job: Job) -> Result<Link, String> {
+    let open = current.get()?;
+    let lang = open.analysis.spec.lang;
+    // One link at a time.
+    stop_share(current.clone());
+    let (sharing, url, qr) = crate::worker(move || {
+        let mime = format.mime().ok_or_else(|| failed(lang, "this kind can't be sent to a phone"))?;
+        let bytes = make(&window, &open, format, &job)?;
+        share::start(share::File { bytes, name: file_name(&open, format), mime }, lang)
+    })
+    .await?;
+    if let Ok(mut slot) = current.sharing.lock() {
+        *slot = Some(sharing);
+    }
+    Ok(Link { url, qr, minutes: share::MINUTES })
+}
+
+/// Closes the link.
+#[tauri::command]
+pub fn stop_share(current: State<'_, Current>) {
+    if let Ok(mut slot) = current.sharing.lock() {
+        *slot = None;
+    }
 }
 
 fn display(path: &Path) -> String {

@@ -9,6 +9,7 @@ mod pdf;
 mod pptx;
 mod save;
 mod settings;
+mod share;
 mod themes;
 
 use serde::Serialize;
@@ -36,6 +37,8 @@ pub(crate) struct Current {
     pub(crate) target: Mutex<Option<(save::Format, PathBuf)>>,
     /// What "Forget everything" removed, for undo.
     pub(crate) forgotten: Mutex<Vec<memory::Forgotten>>,
+    /// The export a phone can fetch, while its QR code is on screen.
+    pub(crate) sharing: Mutex<Option<share::Sharing>>,
     /// The language chosen in Settings, and the one Windows is in.
     pub(crate) speak: Mutex<Speak>,
 }
@@ -257,6 +260,8 @@ fn main() {
             save::choose_export,
             save::emulate,
             save::write_export,
+            save::share,
+            save::stop_share,
             initial_file,
             themes::themes,
             themes::use_theme,
