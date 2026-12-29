@@ -45,6 +45,8 @@ A checkpoint with no code changes edits the vault and commits nothing.
    under `## Decisions` (never delete one; mark a replaced one as replaced), and update `updated:`.
 2. `wiki\_hot.md`: only the sheet-dash block, 5 lines at most, moved to the top of the project blocks.
 3. `wiki\log.md`: append an entry (format below).
+4. When a feature changed: update its page in `wiki\concepts\` with the brief's text, and `updated:`. The hub's
+   `## Design` lists the pages. Sessions read these instead of the code, so they must stay right.
 
 ### page (a new wiki page)
 1. Read `_schema.md`. Create the page at the path the brief gives, with its front-matter and layout.

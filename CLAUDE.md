@@ -44,6 +44,13 @@ It asks a few quick questions first, with its guesses already chosen. `sheet-das
 - Show at most the first 50 lines of terminal output, and only errors and failures from test logs.
 - After a file's first version, make targeted edits instead of rewriting it.
 
+## Vault first
+- Whenever you need information about this project, check the vault first: the project hub, then the feature
+  page it links under `## Design`. If the vault answers it, don't look it up in the code.
+- Read the code only when the vault doesn't say, or to change or debug it.
+- When a feature changes, update its page at the next checkpoint. If the code and a page disagree, the code is
+  right: fix the page.
+
 ## Vault (knowledge base)
 `<VAULT>` = `C:\SIDE BITCHES\VAULT\TOOLS\` is this project's only vault. "Ingest",
 "file this", "checkpoint", "save to the vault" and "update the wiki" always mean it.
