@@ -1,5 +1,5 @@
-//! What to ask the user. Only real doubts about something the dashboard shows, and each question
-//! already has a guess in place, so ignoring them all is fine.
+//! What to ask the user before the dashboard is made: always what it is about and what to compare,
+//! then any real doubts about what it will show. Every question comes with a guess already chosen.
 
 use crate::analyze::Options;
 use crate::dates;
@@ -8,17 +8,18 @@ use crate::lang::{self, ltr, Lang};
 use crate::model::*;
 use crate::parse::DateOrder;
 use crate::profile::{fold_arabic, Adding, UnclearDate};
-use crate::query::OVERALL;
 use serde::Serialize;
 
-/// More than this at once is a form, not a quick question.
-const MOST: usize = 4;
+/// Few enough to answer at a glance.
+const MOST: usize = 5;
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Question {
     pub id: String,
     pub text: String,
     pub why: String,
+    /// The chosen answer is the user's own, from before, not a guess.
+    pub answered: bool,
     pub choices: Vec<Choice>,
 }
 
@@ -96,19 +97,22 @@ fn add_or_average(data: &Dataset, cols: &[usize], doubt: &Adding, lang: Lang) ->
         Lang::En => format!("Should {shown} be added up or averaged?"),
         Lang::Ar => format!("هل نجمع {shown} أم نحسب المتوسط؟"),
     };
-    Question { id: format!("agg:{}", first.name), text, why, choices }
+    Question { id: format!("agg:{}", first.name), text, why, answered: false, choices }
 }
 
-pub(crate) fn questions(data: &Dataset, spec: &Spec, doubts: &[Doubt], measures: &[(usize, f64)], sheets: &[(usize, String)], options: &Options, lang: Lang) -> Vec<Question> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn questions(data: &Dataset, spec: &Spec, doubts: &[Doubt], measures: &[(usize, f64)], groups: &[usize], sheets: &[(usize, String)], options: &Options, lang: Lang) -> Vec<Question> {
     let mut out = Vec::new();
 
+    // Asked alone: every other question depends on the sheet.
     if options.sheet.is_none() && sheets.len() > 1 {
-        out.push(Question {
+        return vec![Question {
             id: "sheet".into(),
             text: lang.pick("Which sheet do you want to see?", "أي ورقة تريد عرضها؟").into(),
             why: lang.pick("Several sheets hold about the same amount of data.", "عدة أوراق تحتوي على كمية متقاربة من البيانات.").into(),
+            answered: false,
             choices: sheets.iter().take(6).enumerate().map(|(at, (i, name))| choice(isolate(name), at == 0, |o| o.sheet = Some(*i))).collect(),
-        });
+        }];
     }
 
     if let Some((d, unclear)) = spec.date.and_then(|d| Some((d, doubts.get(d)?.date.as_ref()?))) {
@@ -125,9 +129,26 @@ pub(crate) fn questions(data: &Dataset, spec: &Spec, doubts: &[Doubt], measures:
                 Lang::Ar => format!("في {}، أي يوم هو {}؟", isolate(name), ltr(&unclear.example)),
             },
             why: lang.pick("Every date in the column works with the day first or the month first.", "كل تاريخ في العمود يصح قراءته باليوم أولًا أو بالشهر أولًا.").into(),
+            answered: false,
             choices: vec![reading(unclear.day_first, DateOrder::DayFirst), reading(unclear.month_first, DateOrder::MonthFirst)],
         });
     }
+
+    // What the dashboard shows now comes first in both lists.
+    let mut pick = |id: &str, text: &str, why: &str, cols: Vec<usize>, chosen: &Option<String>, set: fn(&mut Options, String)| {
+        if cols.len() > 1 {
+            let names = cols.iter().take(6).map(|&i| &data.columns[i].name);
+            out.push(Question {
+                id: id.into(),
+                text: text.into(),
+                why: why.into(),
+                answered: chosen.as_ref().is_some_and(|c| *c == data.columns[cols[0]].name),
+                choices: names.enumerate().map(|(at, name)| choice(isolate(name), at == 0, |o| set(o, name.clone()))).collect(),
+            });
+        }
+    };
+    pick("main", lang.pick("What should this dashboard be about?", "ما الذي تدور حوله لوحة المعلومات؟"), lang.pick("This is the number most of the charts will show.", "هذا هو الرقم الذي ستعرضه معظم المخططات."), measures.iter().map(|m| m.0).collect(), &options.main, |o, n| o.main = Some(n));
+    pick("by", lang.pick("What do you want to compare?", "ما الذي تريد مقارنته؟"), lang.pick("The main number is split by this first.", "يُقسَّم الرقم الرئيسي حسبه أولًا."), groups.to_vec(), &options.by, |o, n| o.by = Some(n));
 
     let compared: Vec<usize> = spec.charts.iter().filter(|c| c.kind == ChartKind::Compare).flat_map(|c| c.cols.iter().copied()).collect();
     let mut used: Vec<usize> = Vec::new();
@@ -162,21 +183,6 @@ pub(crate) fn questions(data: &Dataset, spec: &Spec, doubts: &[Doubt], measures:
         }
     }
 
-    // Two measures as good as each other: only the user knows what the sheet is for.
-    if options.main.is_none() {
-        let top = measures.first().map_or(0.0, |m| m.1);
-        let rivals: Vec<&str> = measures.iter().filter(|(i, s)| top - s < 5.0 && !compared.contains(i)).map(|(i, _)| data.columns[*i].name.as_str()).take(4).collect();
-        let first_is_shown = measures.first().is_some_and(|(i, _)| !compared.contains(i) && !OVERALL.contains(&data.columns[*i].name.as_str()));
-        if rivals.len() > 1 && first_is_shown {
-            out.push(Question {
-                id: "main".into(),
-                text: lang.pick("What should this dashboard be about?", "ما الذي تدور حوله لوحة المعلومات؟").into(),
-                why: lang.pick("These columns look equally important.", "هذه الأعمدة تبدو متساوية في الأهمية.").into(),
-                choices: rivals.iter().enumerate().map(|(at, name)| choice(isolate(name), at == 0, |o| o.main = Some(name.to_string()))).collect(),
-            });
-        }
-    }
-
     out.extend(used.iter().copied().filter(|&i| Some(i) != spec.measure).filter_map(ask_adding));
 
     let grouped = |i: usize| spec.filters.contains(&i) || spec.charts.iter().any(|c| c.x == Some(i) || c.split == Some(i));
@@ -190,11 +196,18 @@ pub(crate) fn questions(data: &Dataset, spec: &Spec, doubts: &[Doubt], measures:
                 Lang::Ar => format!("هل {} طريقة مفيدة لتجميع الصفوف؟", isolate(name)),
             },
             why: lang.pick("Most of its values differ, so the groups are very small.", "معظم قيمه مختلفة، فتكون المجموعات صغيرة جدًا.").into(),
+            answered: false,
             choices: vec![
                 choice(lang.pick("Yes, group by it", "نعم، جمّع حسبه"), true, kind(Kind::Category)),
                 choice(lang.pick("No, leave it out", "لا، اتركه"), false, kind(Kind::Text)),
             ],
         });
+    }
+    // Nothing to choose between, but how the one number is worked out always matters.
+    if out.is_empty() {
+        if let Some((m, d)) = spec.measure.filter(|&m| data.columns[m].kind != Kind::Percent).and_then(|m| Some((m, doubts.get(m)?))) {
+            out.push(Question { answered: options.aggs.contains_key(&data.columns[m].name), ..add_or_average(data, &[m], &d.adding, lang) });
+        }
     }
     out.truncate(MOST);
     out

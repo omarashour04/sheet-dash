@@ -76,10 +76,12 @@ export interface Options {
   keepTotals: boolean;
   /** The column the dashboard is about. */
   main: string | null;
+  /** The category it is split by first. */
+  by: string | null;
 }
 
 /** Something Rust was unsure of. `set` holds the corrections an answer makes. */
-export interface Question { id: string; text: string; why: string; choices: { label: string; guess: boolean; set: Options }[] }
+export interface Question { id: string; text: string; why: string; answered: boolean; choices: { label: string; guess: boolean; set: Options }[] }
 
 export interface ColumnInfo { name: string; kind: Kind; agg: Agg; currency: string; confidence: number; reasons: string[]; aggReason: string; aggSure: boolean }
 

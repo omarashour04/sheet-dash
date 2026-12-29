@@ -27,6 +27,8 @@ pub struct Options {
     pub keep_totals: bool,
     /// The column the dashboard is about.
     pub main: Option<String>,
+    /// The category it is split by first.
+    pub by: Option<String>,
 }
 
 /// One control the "What I assumed" drawer can offer.
@@ -220,12 +222,12 @@ pub fn analyze_in(book: &Book, options: &Options, speak: Speak) -> Result<Analys
     let mut dataset = Dataset { rows: table.rows.len(), columns: profiles.into_iter().map(|p| p.column).collect() };
     let title = book.name.rsplit_once('.').map_or(book.name.as_str(), |(stem, _)| stem).to_string();
     let arabic = lang::mostly_arabic(&table.names);
-    let (mut spec, measures) = choose::choose(&mut dataset, title, &year_only, options.main.as_deref(), lang, &mut assumptions);
+    let choose::Chosen { mut spec, measures, groups } = choose::choose(&mut dataset, title, &year_only, options, lang, &mut assumptions);
     spec.rtl = lang == Lang::Ar;
     // Arabic sheets and Arabic readers start the week on Saturday.
     spec.saturday = arabic || spec.rtl;
     let rival_sheets: Vec<(usize, String)> = rival_sheets.into_iter().map(|i| (i, sheets[i].clone())).collect();
-    let questions = ask::questions(&dataset, &spec, &doubts, &measures, &rival_sheets, options, lang);
+    let questions = ask::questions(&dataset, &spec, &doubts, &measures, &groups, &rival_sheets, options, lang);
     let measures = measures.into_iter().map(|(i, _)| dataset.columns[i].name.clone()).collect();
     let info = TableInfo { sheet: sheet.name.clone(), sheets, header_row, rows: dataset.rows, columns: table.cols.len() };
     Ok(Analysis { dataset, spec, assumptions, columns, table: info, questions, measures })

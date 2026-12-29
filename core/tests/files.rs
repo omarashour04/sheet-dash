@@ -274,9 +274,11 @@ fn ids(a: &Analysis) -> Vec<&str> {
 }
 
 #[test]
-fn clear_files_ask_nothing() {
+fn every_file_is_asked_about_and_clear_ones_only_the_basics() {
     for file in ["clean_sales.xlsx", "messy_sales.xlsx", "arabic_sales.csv", "grades.xlsx", "expenses.csv", "catalog.xlsx"] {
-        assert_eq!(ids(&run(file)), Vec::<&str>::new(), "{file}");
+        let a = run(file);
+        assert!(!a.questions.is_empty(), "{file} asks nothing");
+        assert!(ids(&a).iter().all(|q| ["main", "by"].contains(q)), "{file}: {:?}", ids(&a));
     }
 }
 
@@ -302,6 +304,7 @@ fn an_answer_settles_its_question() {
     let mut options = Options::default();
     let first = analyze(&book, &options).unwrap();
     assert_eq!(ids(&first), ["date:Date", "main", "agg:Net"]);
+    assert!(first.questions.iter().all(|q| !q.answered));
     assert!(first.questions.iter().all(|q| q.choices.iter().filter(|c| c.guess).count() == 1), "one guess each");
 
     // The second choice each time, so every answer changes something.
@@ -313,22 +316,41 @@ fn an_answer_settles_its_question() {
         options.main = set.main.or(options.main);
     }
     let after = analyze(&book, &options).unwrap();
-    assert_eq!(ids(&after), Vec::<&str>::new());
+    // The basics are always asked, with the last answer chosen.
+    assert_eq!(ids(&after), ["main"]);
+    assert!(after.questions[0].answered && after.questions[0].choices[0].guess);
     assert_eq!(after.measures[0], "Total Sales");
     assert_eq!(column(&after, "Net").1.agg, Agg::Average);
     assert_ne!(column(&first, "Date").1.dates(), column(&after, "Date").1.dates());
 
     // Agreeing with a guess settles it too.
     options.aggs.insert("Net".into(), Agg::Sum);
-    assert_eq!(ids(&analyze(&book, &options).unwrap()), Vec::<&str>::new());
+    assert_eq!(ids(&analyze(&book, &options).unwrap()), ["main"]);
+}
+
+#[test]
+fn the_chosen_group_comes_first() {
+    let book = open(&data("clean_sales.xlsx")).unwrap();
+    let first = analyze(&book, &Options::default()).unwrap();
+    let by = first.questions.iter().find(|q| q.id == "by").unwrap();
+    let set = by.choices[1].set.clone();
+    let wanted = set.by.clone().unwrap();
+    let after = analyze(&book, &set).unwrap();
+    assert_eq!(after.dataset.columns[after.spec.category.unwrap()].name, wanted);
+}
+
+#[test]
+fn a_file_with_one_number_is_still_asked_about() {
+    let a = analyze(&csv("single", &rows("Date,Amount", |i| format!("2025-01-{:02},{}", i % 28 + 1, 100 + i))), &Options::default()).unwrap();
+    assert_eq!(ids(&a), ["agg:Amount"]);
 }
 
 #[test]
 fn months_side_by_side_get_one_question() {
     let text = rows("Shop,Jan,Feb,Mar", |i| format!("S{},{},{},{}", i % 7, 200 + i * 7, 210 + i * 5, 190 + i * 6));
     let a = analyze(&csv("months", &text), &Options::default()).unwrap();
-    assert_eq!(ids(&a), ["agg:Jan"]);
-    assert_eq!(a.questions[0].choices[0].set.aggs.len(), 3);
+    assert_eq!(ids(&a), ["main", "agg:Jan"]);
+    assert_eq!(a.questions[1].choices[0].set.aggs.len(), 3);
 }
 
 #[test]

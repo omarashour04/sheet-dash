@@ -1,7 +1,7 @@
 # sheet-dash
 
 Windows desktop app in Rust: drop in an Excel or CSV file and a finished, interactive dashboard appears.
-The user never picks columns or chart types. `sheet-dash` is a working name.
+It asks a few quick questions first, with its guesses already chosen. `sheet-dash` is a working name.
 
 ## Commands and layout
 - `core/` Rust library: reads files, labels columns, chooses charts, calculates. `cli/` prints its result as JSON.
@@ -21,7 +21,8 @@ The user never picks columns or chart types. `sheet-dash` is a working name.
 ## Rules
 - Fully offline: no accounts, no telemetry, no network calls at runtime. Libraries are bundled, no CDN.
 - Never modify the source file.
-- If something is ambiguous, make the best guess, show the dashboard anyway, and list the guess under "What I assumed".
+- If something is ambiguous, make the best guess, ask about it, and list the guess under "What I assumed".
+- Always ask the questions before making the dashboard, in one popup, so one click accepts every guess.
 - Never sum IDs, phone numbers, years or percentages.
 - Fixed scoring rules choose the charts, not an AI model. Every number shown is calculated from the data.
 - Empty, password-protected or broken files get a friendly message. Never crash.

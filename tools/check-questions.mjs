@@ -1,4 +1,4 @@
-// Answers, skips and undoes questions in the real app, and checks the answers are remembered.
+// Answers, repeats and undoes the questions in the real app, and checks the answers are remembered.
 //   node tools/check-questions.mjs target/release/sheet-dash.exe <output folder>
 import { spawn } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -28,7 +28,7 @@ async function session(port, work) {
   let page;
   try {
     page = await connect(port);
-    await page.until("document.getElementById('board')?.hidden === false");
+    await page.until("document.getElementById('ask')?.open");
     await page.size(1280, 900);
     await page.scheme('light');
     await work(page);
@@ -38,45 +38,49 @@ async function session(port, work) {
     app.kill();
   }
 }
-const asked = (page) => page.run("document.getElementById('ask').hidden ? '' : document.querySelector('#ask h3').textContent.replace(/[\\u2068\\u2069]/g, '')");
+const strip = "replace(/[\\u2068\\u2069]/g, '')";
+const asked = (page) => page.run(`[...document.querySelectorAll('#ask legend')].map((e) => e.textContent.${strip}).join(' | ')`);
+const chosen = (page) => page.run(`[...document.querySelectorAll('#ask label:has(:checked)')].map((e) => e.textContent.${strip}).join(' | ')`);
 const about = (page) => page.run("document.querySelector('.about select').value");
-const press = (page, n) => page.run(`document.querySelectorAll('#ask .choices button')[${n}].click()`);
-const change = (page, before) => page.until(`(document.getElementById('ask').hidden ? '' : document.querySelector('#ask h3').textContent.replace(/[\\u2068\\u2069]/g, '')) !== ${JSON.stringify(before)}`);
+const pick = (page, question, n) => page.run(`document.querySelectorAll('#ask fieldset')[${question}].querySelectorAll('input')[${n}].click()`);
+const go = async (page) => {
+  await page.run("document.querySelector('#ask .primary').click()");
+  await page.until("!document.getElementById('board').hidden");
+};
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 await session(9341, async (page) => {
-  const first = await asked(page);
-  check('asks about the date first', first.startsWith('In Date, which day is'), first);
-  await new Promise((r) => setTimeout(r, 1500));
-  await page.shot(join(folder, 'question-light.png'));
+  check('asks before any dashboard', await page.run("document.getElementById('board').hidden && document.getElementById('export').hidden"));
+  const all = await asked(page);
+  check('asks about the date, the main number and Net', /^In Date, which day is .* \| What should this dashboard be about\? \| Should Net be/.test(all), all);
+  await wait(900);
+  await page.shot(join(folder, 'questions-light.png'));
   await page.scheme('dark');
-  await new Promise((r) => setTimeout(r, 800));
-  await page.shot(join(folder, 'question-dark.png'));
+  await wait(500);
+  await page.shot(join(folder, 'questions-dark.png'));
   await page.scheme('light');
-  await press(page, 1);
-  await change(page, first);
-  const second = await asked(page);
-  check('then what it is about', second === 'What should this dashboard be about?', second);
-  await press(page, 1);
-  await change(page, second);
+  await pick(page, 0, 1);
+  await pick(page, 1, 1);
+  await go(page);
   check('the answer changes the main number', (await about(page)) === 'Total Sales', await about(page));
-  const third = await asked(page);
-  check('then Net', third.startsWith('Should Net be'), third);
-  await page.run("document.querySelector('#ask .quiet').click()");
-  check('skipping the last one closes the card', (await asked(page)) === '');
   await page.run("document.getElementById('assumed').click()");
-  check('says corrections are saved', (await page.run("document.querySelector('.mine').textContent")).includes('saved on this PC'));
+  check('says the answers are saved', (await page.run("document.getElementById('saved').textContent")).includes('saved on this PC'));
+  await wait(1200);
   await page.shot(join(folder, 'drawer.png'));
 });
 await session(9342, async (page) => {
-  check('remembers the answers after a restart', (await about(page)) === 'Total Sales', await about(page));
-  check('asks a skipped question again', (await asked(page)).startsWith('Should Net be'), await asked(page));
-  const units = "const s = document.querySelector('.about select'); s.value = 'Net'; s.dispatchEvent(new Event('change'))";
-  await page.run(units);
+  check('asks again after a restart, with the last answer chosen', /Total Sales.*last time/.test(await chosen(page)), await chosen(page));
+  await go(page);
+  check('one click keeps it', (await about(page)) === 'Total Sales', await about(page));
+  await page.run("const s = document.querySelector('.about select'); s.value = 'Net'; s.dispatchEvent(new Event('change'))");
   await page.until("document.querySelector('.about select').value === 'Net' && document.querySelector('.kpi span').textContent.includes('Net')");
   check('the About menu changes the main number', true);
-  await page.run("document.getElementById('assumed').click(); document.querySelector('.mine button').click()");
-  await page.until("!document.querySelector('.mine') && document.querySelector('.about select').value === 'Revenue'");
-  check('undoing starts over', (await asked(page)).startsWith('In Date'), await asked(page));
+  await page.run("document.getElementById('assumed').click(); document.querySelector('#saved button').click()");
+  await page.until("!document.getElementById('saved') && document.querySelector('.about select').value === 'Revenue'");
+  await page.run("document.querySelector('#drawer .mine button').click()");
+  check('can be asked again from the panel', (await asked(page)).startsWith('In Date'), await asked(page));
+  await page.run("document.querySelector('#ask .quiet').click()");
+  check('cancelling goes back to the dashboard', await page.run("!document.getElementById('ask').open && !document.getElementById('board').hidden"));
 });
 console.log(failed ? `${failed} failed` : 'all passed');
 process.exitCode = failed ? 1 : 0;

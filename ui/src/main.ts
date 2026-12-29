@@ -6,7 +6,7 @@ import * as charts from './charts';
 import * as format from './format';
 import { progress, sunset } from './scene';
 import { aiDialog, applyColours, setupThemes, themePanel } from './themes';
-import type { Agg, Assumption, ChartView, Dashboard, DateOrder, Filters, Fix, Kind, KpiView, Options, Question, Unit, View } from './types';
+import type { Agg, Assumption, ChartView, Dashboard, DateOrder, Filters, Fix, Kind, KpiView, Options, Unit, View } from './types';
 
 // ---------- small DOM helpers. Cell text only ever goes in through textContent. ----------
 
@@ -58,7 +58,6 @@ $('root').innerHTML = `
     </div>
   </section>
   <section id="board" hidden>
-    <div id="ask" class="card" role="region" aria-label="A quick question" hidden></div>
     <div id="filters"></div>
     <div id="kpis"></div>
     <div id="charts"></div>
@@ -68,6 +67,7 @@ $('root').innerHTML = `
 <footer><span id="status" role="status"></span><span class="by">by Whobuiltdis</span><span class="version">v${pkg.version}</span></footer>
 <aside id="drawer" class="drawer" hidden aria-label="What I assumed"></aside>
 <aside id="themes-panel" class="drawer" hidden aria-label="Themes"></aside>
+<dialog id="ask" aria-label="Questions about this file"></dialog>
 <dialog id="ai-dialog" aria-label="Use with AI"></dialog>
 <div id="busy" hidden></div>
 <dialog id="warn" aria-labelledby="warn-title">
@@ -84,11 +84,9 @@ let view: View;
 let filters: Filters = { dates: null, cats: [] };
 let options: Options = freshOptions();
 let request = 0;
-/** Questions put aside until the file is opened again. */
-let skipped = new Set<string>();
 
 function freshOptions(): Options {
-  return { sheet: null, headerRow: null, kinds: {}, aggs: {}, dateOrders: {}, keepTotals: false, main: null };
+  return { sheet: null, headerRow: null, kinds: {}, aggs: {}, dateOrders: {}, keepTotals: false, main: null, by: null };
 }
 
 // ---------- theme ----------
@@ -443,13 +441,7 @@ async function refresh() {
 
 // ---------- the dashboard ----------
 
-function show(next: Dashboard) {
-  dash = next;
-  filters = { dates: null, cats: [] };
-  request++;
-  $('drop').hidden = true;
-  $('board').hidden = false;
-  $('board').dir = next.spec.rtl ? 'rtl' : 'ltr';
+function heading(next: Dashboard) {
   $('title').textContent = next.spec.title;
   document.title = `${next.spec.title} – sheet-dash`;
   const t = next.table;
@@ -457,6 +449,18 @@ function show(next: Dashboard) {
   $('meta').textContent = t
     ? [`${t.rows.toLocaleString('en-US')} rows`, `${t.columns} columns`, t.sheets.length > 1 ? `sheet “${t.sheet}”` : ''].filter(Boolean).join(' · ')
     : `${next.view.total.toLocaleString('en-US')} rows · exported dashboard`;
+}
+
+function show(next: Dashboard) {
+  dash = next;
+  filters = { dates: null, cats: [] };
+  request++;
+  $('drop').hidden = true;
+  $<HTMLDialogElement>('ask').close();
+  $('drop').classList.remove('asking');
+  $('board').hidden = false;
+  heading(next);
+  $('board').dir = next.spec.rtl ? 'rtl' : 'ltr';
   $('count').textContent = String(next.assumptions.length);
   $('assumed').hidden = false;
   $('open').hidden = !backend.host;
@@ -466,7 +470,6 @@ function show(next: Dashboard) {
   view = next.view;
   buildKpis(next.view.kpis);
   buildCharts(next.view.charts);
-  buildQuestion();
   buildFilters(next.view);
   apply(next.view);
   $('insights').style.setProperty('--i', String(next.view.charts.length + 2));
@@ -476,42 +479,91 @@ function show(next: Dashboard) {
 
 // ---------- questions ----------
 
-/** Shows the first unanswered question. The dashboard already uses the guess, so it can wait. */
-function buildQuestion(focus = false) {
-  const waiting = (backend.host && dash?.questions?.filter((q) => !skipped.has(q.id))) || [];
-  const box = $('ask');
-  const q = waiting[0];
-  box.hidden = !q;
-  if (!q) {
-    box.replaceChildren();
-    return;
+/** Asks everything in one popup before the dashboard is made. `seen` holds what was already asked. */
+function askFirst(next: Dashboard, seen = new Set<string>()) {
+  request++;
+  toggleDrawer(false);
+  // Asked again about the dashboard on screen, it stays behind the popup. A new file has none yet.
+  if (dash !== next) {
+    dash = null;
+    heading(next);
+    for (const id of ['board', 'assumed', 'export', 'open']) $(id).hidden = true;
+    $('drop').hidden = false;
+    $('drop').classList.add('asking');
   }
-  const buttons = q.choices.map((c) => {
-    const button = el('button', { type: 'button', className: c.guess ? 'guess' : '' }, english(c.label), ...(c.guess ? [el('small', {}, 'my guess')] : []));
-    button.onclick = () => void answer(q, c.set);
-    return button;
-  });
-  const skip = el('button', { type: 'button', className: 'quiet' }, 'Skip');
-  skip.onclick = () => {
-    skipped.add(q.id);
-    buildQuestion(true);
+  const questions = (next.questions ?? []).filter((q) => !seen.has(q.id));
+  questions.forEach((q) => seen.add(q.id));
+  const picked = questions.map((q) => Math.max(0, q.choices.findIndex((c) => c.guess)));
+  const fields = questions.map((q, at) =>
+    el(
+      'fieldset',
+      { style: `--i:${at}` },
+      el('legend', {}, english(q.text)),
+      el('p', {}, english(q.why)),
+      el(
+        'div',
+        { className: 'choices' },
+        ...q.choices.map((c, n) => {
+          const input = el('input', { type: 'radio', name: `question-${at}`, checked: c.guess });
+          input.onchange = () => (picked[at] = n);
+          return el('label', {}, input, english(c.label), ...(c.guess ? [el('small', {}, q.answered ? 'last time' : 'my guess')] : []));
+        }),
+      ),
+    ),
+  );
+  const go = el('button', { type: 'submit', className: 'primary' }, 'Make my dashboard');
+  const cancel = el('button', { type: 'button', className: 'quiet' }, 'Cancel');
+  cancel.onclick = stopAsking;
+  const problem = el('p', { className: 'problem', role: 'alert', hidden: true });
+  const intro = questions.length ? 'My guesses are already chosen. Change what’s wrong, then continue.' : 'There is nothing to choose in this file.';
+  const form = el('form', {}, el('h2', {}, seen.size > questions.length ? 'One more thing' : 'Before I make your dashboard'), el('p', {}, intro), ...fields, problem, el('div', { className: 'end' }, cancel, go));
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    go.disabled = true;
+    const before = structuredClone(options);
+    questions.forEach((q, at) => merge(q.choices[picked[at]].set));
+    const mine = ++request;
+    try {
+      const made = await backend.host!.refix(options);
+      if (mine !== request) return;
+      // An answer can raise a new doubt, such as when another sheet was chosen.
+      if (made.questions?.some((q) => !seen.has(q.id))) askFirst(made, seen);
+      else show(made);
+    } catch (error) {
+      options = before;
+      go.disabled = false;
+      problem.textContent = String(error);
+      problem.hidden = false;
+    }
   };
-  const left = waiting.length > 1 ? `Quick question · ${waiting.length} left` : 'Quick question';
-  box.replaceChildren(el('small', {}, left), el('h3', {}, english(q.text)), el('p', {}, english(q.why)), el('div', { className: 'choices' }, ...buttons, skip));
-  if (focus) buttons[0].focus();
+  const popup = $<HTMLDialogElement>('ask');
+  popup.replaceChildren(form);
+  if (!popup.open) popup.showModal();
+  popup.scrollTop = 0;
+  (form.querySelector<HTMLElement>('input:checked') ?? go).focus();
 }
 
-async function answer(q: Question, set: Options) {
-  $('ask').querySelectorAll('button').forEach((b) => (b.disabled = true));
-  await correct((o) => {
-    // Another sheet has other columns, so the other corrections start over.
-    if (set.sheet !== null) Object.assign(o, freshOptions(), { sheet: set.sheet });
-    Object.assign(o.kinds, set.kinds);
-    Object.assign(o.aggs, set.aggs);
-    Object.assign(o.dateOrders, set.dateOrders);
-    if (set.main !== null) o.main = set.main;
-  });
-  buildQuestion(true);
+/** Closes the popup: back to the dashboard if there is one, else to the start screen. */
+function stopAsking() {
+  request++;
+  $<HTMLDialogElement>('ask').close();
+  $('drop').classList.remove('asking');
+  if (dash) return;
+  $('title').textContent = 'sheet-dash';
+  document.title = 'sheet-dash';
+  $('meta').textContent = '';
+  $('status').textContent = '';
+}
+
+/** Adds one answer's corrections to the others. */
+function merge(set: Options) {
+  // Another sheet has other columns, so the other corrections start over.
+  if (set.sheet !== null) options = { ...freshOptions(), sheet: set.sheet };
+  Object.assign(options.kinds, set.kinds);
+  Object.assign(options.aggs, set.aggs);
+  Object.assign(options.dateOrders, set.dateOrders);
+  options.main = set.main ?? options.main;
+  options.by = set.by ?? options.by;
 }
 
 // ---------- what I assumed ----------
@@ -579,13 +631,18 @@ function buildDrawer() {
     el('div', { className: 'card-head' }, el('h2', {}, 'What I assumed'), close),
     dash.assumptions.length ? el('ul', {}, ...dash.assumptions.map(item)) : el('p', {}, 'Nothing needed guessing.'),
   ];
+  if (backend.host) {
+    const again = el('button', { type: 'button' }, 'Ask me the questions again');
+    again.onclick = () => askFirst(dash!);
+    nodes.push(el('div', { className: 'mine' }, again));
+  }
   if (backend.host && JSON.stringify(options) !== JSON.stringify(freshOptions())) {
     const forget = el('button', { type: 'button' }, 'Undo all my corrections');
     forget.onclick = () => void correct((o) => Object.assign(o, freshOptions()));
     const text = dash.remembered
       ? 'Your corrections are saved on this PC and used again for files with the same columns.'
       : 'Your corrections couldn’t be saved, so they only last until you close this file.';
-    nodes.push(el('div', { className: 'mine' }, el('p', {}, text), forget));
+    nodes.push(el('div', { className: 'mine', id: 'saved' }, el('p', {}, text), forget));
   }
   if (dash.columns && backend.host) {
     nodes.push(el('h3', {}, 'Columns'));
@@ -633,6 +690,8 @@ function notice(text: string) {
 }
 
 async function load(path: string) {
+  // Another file dropped on the popup takes its place.
+  if ($<HTMLDialogElement>('ask').open) stopAsking();
   const mine = ++request;
   notice('');
   $('error').hidden = true;
@@ -647,9 +706,8 @@ async function load(path: string) {
     const next = await backend.host!.load(path);
     if (mine !== request) return;
     options = next.options ?? freshOptions();
-    skipped = new Set();
-    $('status').textContent = next.remembered ? 'Used the corrections you made before. See “What I assumed”.' : '';
-    show(next);
+    $('status').textContent = next.remembered ? 'Your answers from last time are already chosen.' : '';
+    askFirst(next);
   } catch (e) {
     if (mine !== request) return;
     if (dash) notice(`${name}: ${e}`);
@@ -704,6 +762,10 @@ darkSystem.addEventListener('change', () => {
 reducedMotion.addEventListener('change', () => drawCharts(true));
 setTheme((storedTheme() as 'light' | 'dark' | null) ?? systemTheme());
 
+$('ask').addEventListener('cancel', (e) => {
+  e.preventDefault();
+  stopAsking();
+});
 $('assumed').onclick = () => toggleDrawer(Boolean($('drawer').hidden));
 $('open').onclick = () => void pick();
 $('choose').onclick = () => void pick();
