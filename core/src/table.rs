@@ -13,18 +13,22 @@ pub(crate) struct Table {
     /// First and last header row, when there is one.
     pub header: Option<(usize, usize)>,
     pub totals: usize,
+    /// How many of the totals have no word such as "Total" and were told by their sums alone.
+    pub unnamed_totals: usize,
+    /// Headers with nothing under them.
+    pub empty: Vec<String>,
     pub notes: usize,
     pub repeated: usize,
 }
 
 const TOTAL_WORDS: &[&str] = &["grand total", "sub total", "subtotal", "sub-total", "totals", "total", "sum", "الإجمالي", "الاجمالي", "إجمالي", "اجمالي", "المجموع", "مجموع"];
 
-fn filled(sheet: &Sheet, row: usize) -> usize {
+pub(crate) fn filled(sheet: &Sheet, row: usize) -> usize {
     sheet.rows.get(row).map_or(0, |r| r.iter().filter(|c| !c.is_empty()).count())
 }
 
 /// Text that reads as words, not as a number or a date.
-fn is_label(cell: &Cell) -> bool {
+pub(crate) fn is_label(cell: &Cell) -> bool {
     match cell {
         Cell::Text(s) => parse::number(s, parse::Decimal::Dot).is_none() && parse::date(s).is_none(),
         // Years head the columns of many summaries.
@@ -33,7 +37,7 @@ fn is_label(cell: &Cell) -> bool {
     }
 }
 
-fn text_of(cell: &Cell) -> String {
+pub(crate) fn text_of(cell: &Cell) -> String {
     match cell {
         Cell::Text(s) => s.split_whitespace().collect::<Vec<_>>().join(" "),
         Cell::Num(v, _) => v.to_string(),
@@ -154,8 +158,48 @@ impl Sum {
     }
 }
 
-/// Removes total and subtotal rows, so nothing is counted twice.
-fn drop_totals(sheet: &Sheet, rows: &mut Vec<usize>, cols: &[usize]) -> usize {
+/// Subtotals with no word saying so. One row equal to the sum of those above it can be chance, so
+/// they only count when they divide the whole table into groups that each add up exactly.
+fn unnamed_totals(rows: &[usize], labelled: impl Fn(usize) -> bool, numbers: impl Fn(usize) -> Vec<(usize, f64)>, width: usize) -> HashSet<usize> {
+    let mut since = vec![Sum::default(); width];
+    let mut all = vec![Sum::default(); width];
+    let (mut found, mut groups, mut open, mut strong) = (HashSet::new(), 0, 0, true);
+    for &r in rows.iter().filter(|&&r| !labelled(r)) {
+        let values = numbers(r);
+        if values.is_empty() {
+            continue;
+        }
+        if values.iter().all(|&(i, v)| since[i].matches(v)) {
+            found.insert(r);
+            groups += 1;
+            strong &= values.len() >= 2 || values[0].1.abs() >= 100.0;
+            open = 0;
+            since.iter_mut().for_each(|s| *s = Sum::default());
+        } else if open == 0 && groups >= 2 && values.iter().all(|&(i, v)| all[i].matches(v)) {
+            found.insert(r);
+        } else {
+            open += 1;
+            // No group is this long; most sheets are told apart from grouped ones here.
+            if open > 5000 {
+                return HashSet::new();
+            }
+            for (i, v) in values {
+                for s in [&mut since[i], &mut all[i]] {
+                    s.total += v;
+                    s.n += 1;
+                }
+            }
+        }
+    }
+    if open == 0 && groups >= 2 && (strong || groups >= 3) {
+        found
+    } else {
+        HashSet::new()
+    }
+}
+
+/// Removes total and subtotal rows, so nothing is counted twice. Returns how many, and how many had no label.
+fn drop_totals(sheet: &Sheet, rows: &mut Vec<usize>, cols: &[usize]) -> (usize, usize) {
     let styles: Vec<parse::Decimal> = cols
         .iter()
         .map(|&c| {
@@ -180,19 +224,22 @@ fn drop_totals(sheet: &Sheet, rows: &mut Vec<usize>, cols: &[usize]) -> usize {
     counts.sort_unstable();
     let median = counts.get(counts.len() / 2).copied().unwrap_or(0);
 
+    let labelled = |r: usize| cols.iter().any(|&c| is_total_label(sheet.cell(r, c)));
+    let unnamed = unnamed_totals(rows, labelled, numbers, cols.len());
+
     let mut since = vec![Sum::default(); cols.len()];
     let mut all = vec![Sum::default(); cols.len()];
     let mut drop = HashSet::new();
     let last = rows.last().copied();
     for &r in rows.iter() {
         let values = numbers(r);
-        let labelled = cols.iter().any(|&c| is_total_label(sheet.cell(r, c)));
+        let labelled = labelled(r);
         let adds_up = values.iter().any(|&(i, v)| since[i].matches(v) || all[i].matches(v));
         let sparse = filled_in(r) * 3 <= median * 2;
         let unlabelled_total = Some(r) == last
             && !values.is_empty()
             && values.iter().all(|&(i, v)| all[i].n >= 3 && all[i].matches(v));
-        if (labelled && (sparse || adds_up)) || unlabelled_total {
+        if (labelled && (sparse || adds_up)) || unlabelled_total || unnamed.contains(&r) {
             drop.insert(r);
             since.iter_mut().for_each(|s| *s = Sum::default());
             continue;
@@ -205,7 +252,7 @@ fn drop_totals(sheet: &Sheet, rows: &mut Vec<usize>, cols: &[usize]) -> usize {
         }
     }
     rows.retain(|r| !drop.contains(r));
-    drop.len()
+    (drop.len(), unnamed.len())
 }
 
 fn unique_names(names: Vec<String>) -> Vec<String> {
@@ -290,7 +337,12 @@ pub(crate) fn find(sheet: &Sheet, header: Option<usize>, keep_totals: bool) -> O
         }
     }
     let cols: Vec<usize> = (0..most).filter(|&c| used[c]).collect();
-    let totals = if keep_totals { 0 } else { drop_totals(sheet, &mut rows, &cols) };
+    let (totals, unnamed_totals) = if keep_totals { (0, 0) } else { drop_totals(sheet, &mut rows, &cols) };
+
+    let empty = match header {
+        Some((_, last)) if !rows.is_empty() => (0..sheet.rows[last].len()).filter(|c| !cols.contains(c)).map(|c| text_of(sheet.cell(last, c))).filter(|n| !n.is_empty()).collect(),
+        _ => Vec::new(),
+    };
 
     let names = cols
         .iter()
@@ -312,5 +364,5 @@ pub(crate) fn find(sheet: &Sheet, header: Option<usize>, keep_totals: bool) -> O
             }
         })
         .collect();
-    Some(Table { names: unique_names(names), cols, rows, header, totals, notes, repeated })
+    Some(Table { names: unique_names(names), cols, rows, header, totals, unnamed_totals, empty, notes, repeated })
 }

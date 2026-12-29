@@ -8,6 +8,7 @@ use crate::parse::DateOrder;
 use crate::profile::{self, Profile};
 use crate::query::OVERALL;
 use crate::ask::{self, Doubt, Question};
+use crate::shape::Origin;
 use crate::read::{Book, Error, Sheet};
 use crate::table::{self, Table};
 use serde::{Deserialize, Serialize};
@@ -110,6 +111,48 @@ fn weight(table: &Table, sheet: &Sheet) -> f64 {
     }
     let density = full as f64 / cells as f64;
     table.rows.len() as f64 * (table.cols.len() as f64).min(12.0) * density * if numbers { 1.5 } else { 1.0 } * if table.header.is_some() { 1.2 } else { 1.0 }
+        // Putting sheets together never loses anything, so it wins a tie with its own parts.
+        * if sheet.origin.made() { 1.05 } else { 1.0 }
+}
+
+/// Says how a sheet was put together, with enough numbers to check it by.
+fn explain(origin: &Origin, lang: Lang, out: &mut Vec<Assumption>) {
+    let list = |names: &[String]| names.iter().map(|n| isolate(n)).collect::<Vec<_>>().join(lang.pick(", ", "، "));
+    match origin {
+        Origin::File | Origin::Part => {}
+        Origin::Together { members, left_out, totals } => {
+            let mut text = match lang {
+                Lang::En => format!("{} sheets with the same columns are shown together: {}.", members.len(), list(members)),
+                Lang::Ar => format!("تُعرض معًا الأوراق ذات الأعمدة نفسها (عددها {}): {}.", ltr(members.len()), list(members)),
+            };
+            if !left_out.is_empty() {
+                text += &match lang {
+                    Lang::En => format!(" Left out as a summary or a copy of the others: {}.", list(left_out)),
+                    Lang::Ar => format!(" استُبعد لأنه ملخص أو نسخة من غيره: {}.", list(left_out)),
+                };
+            }
+            if *totals > 0 {
+                text += &match lang {
+                    Lang::En => format!(" Total rows set aside: {totals}."),
+                    Lang::Ar => format!(" صفوف الإجماليات المستبعدة: {}.", ltr(totals)),
+                };
+            }
+            out.push(Assumption::new("together".into(), text, None));
+        }
+        Origin::Linked { links, inner, .. } => {
+            explain(inner, lang, out);
+            for l in links {
+                let mut text = match lang {
+                    Lang::En => format!("{} came from {}, matched by {}. Found for {} of {} rows.", list(&l.brought), isolate(&l.sheet), isolate(&l.key), l.matched, l.rows),
+                    Lang::Ar => format!("أُخذ {} من {} بمطابقة {}. وُجد لـ {} من {} من الصفوف.", list(&l.brought), isolate(&l.sheet), isolate(&l.key), ltr(l.matched), ltr(l.rows)),
+                };
+                if l.numbers_left {
+                    text += lang.pick(" Its numbers were left out, because they would be counted more than once.", " لم تُؤخذ أرقامها لأنها ستُحتسب أكثر من مرة.");
+                }
+                out.push(Assumption::new(format!("link:{}", l.sheet), text, None));
+            }
+        }
+    }
 }
 
 pub fn analyze(book: &Book, options: &Options) -> Result<Analysis, Error> {
@@ -130,7 +173,10 @@ pub fn analyze_in(book: &Book, options: &Options, speak: Speak) -> Result<Analys
     // The sort is stable, so the first of equally good sheets wins.
     tables.sort_by(|a, b| b.0.total_cmp(&a.0));
     let best = tables.first().map_or(0.0, |t| t.0);
-    let rival_sheets: Vec<usize> = tables.iter().filter(|t| t.0 > 0.0 && t.0 >= best * 0.8).map(|t| t.1).collect();
+    // Once there is a choice to make, every sheet with a real table is offered.
+    let special = book.sheets.iter().any(|s| s.origin != Origin::File);
+    let real = |t: &Table| t.header.is_some() && t.cols.len() >= 2 && t.rows.len() >= 2;
+    let rival_sheets: Vec<usize> = tables.iter().filter(|t| t.0 > 0.0 && (t.0 >= best * 0.8 || (special && real(&t.2)))).map(|t| t.1).collect();
     let (_, index, table) = tables.into_iter().next().ok_or(Error::Empty)?;
     if table.rows.is_empty() || table.cols.is_empty() {
         return Err(Error::Empty);
@@ -141,15 +187,26 @@ pub fn analyze_in(book: &Book, options: &Options, speak: Speak) -> Result<Analys
     let mut assumptions = Vec::new();
     let sheets: Vec<String> = book.sheets.iter().map(|s| s.name.clone()).collect();
     if sheets.len() > 1 {
-        let others: Vec<String> = sheets.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, n)| isolate(n)).collect();
+        let others: Vec<String> = sheets.iter().enumerate().filter(|(i, n)| *i != index && !book.sheets[*i].origin.made() && !sheet.origin.members().contains(&n.as_str())).map(|(_, n)| isolate(n)).collect();
         assumptions.push(Assumption::new(
             "sheet".into(),
             match lang {
+                Lang::En if others.is_empty() => format!("Showing {}.", isolate(&sheet.name)),
+                Lang::Ar if others.is_empty() => format!("المعروض: {}.", isolate(&sheet.name)),
                 Lang::En => format!("Showing the sheet {}. Not shown: {}.", isolate(&sheet.name), others.join(", ")),
                 Lang::Ar => format!("تُعرض ورقة {}. الأوراق غير المعروضة: {}.", isolate(&sheet.name), others.join("، ")),
             },
             Some(Fix::Sheet { options: sheets.clone(), current: index }),
         ));
+    }
+    explain(&sheet.origin, lang, &mut assumptions);
+    if !table.empty.is_empty() {
+        let names: Vec<String> = table.empty.iter().map(|n| isolate(n)).collect();
+        let text = match lang {
+            Lang::En => format!("Nothing is saved under {}, so it was left out. If Excel shows values there, open the file in Excel, save it, then open it here again.", names.join(", ")),
+            Lang::Ar => format!("لا توجد قيم محفوظة تحت {}، فلم يُعرض. إذا كان Excel يعرض قيمًا هناك، فافتح الملف في Excel واحفظه ثم افتحه هنا مرة أخرى.", names.join("، ")),
+        };
+        assumptions.push(Assumption::new("empty".into(), text, None));
     }
     let header_row = table.header.map_or(0, |h| h.1 + 1);
     let header_text = match (table.header, lang) {
@@ -226,8 +283,8 @@ pub fn analyze_in(book: &Book, options: &Options, speak: Speak) -> Result<Analys
     spec.rtl = lang == Lang::Ar;
     // Arabic sheets and Arabic readers start the week on Saturday.
     spec.saturday = arabic || spec.rtl;
-    let rival_sheets: Vec<(usize, String)> = rival_sheets.into_iter().map(|i| (i, sheets[i].clone())).collect();
-    let questions = ask::questions(&dataset, &spec, &doubts, &measures, &groups, &rival_sheets, options, lang);
+    let rival_sheets: Vec<(usize, &Sheet)> = rival_sheets.into_iter().map(|i| (i, &book.sheets[i])).collect();
+    let questions = ask::questions(&dataset, &spec, &doubts, &measures, &groups, &rival_sheets, table.unnamed_totals, options, lang);
     let measures = measures.into_iter().map(|(i, _)| dataset.columns[i].name.clone()).collect();
     let info = TableInfo { sheet: sheet.name.clone(), sheets, header_row, rows: dataset.rows, columns: table.cols.len() };
     Ok(Analysis { dataset, spec, assumptions, columns, table: info, questions, measures })

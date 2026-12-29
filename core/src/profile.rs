@@ -108,7 +108,7 @@ impl Name {
         ["number of", "no of", "no. of", "num of", "# of", "count of", "عدد"].iter().any(|p| self.lower.contains(p))
     }
 
-    fn is_identifier(&self) -> bool {
+    pub(crate) fn is_identifier(&self) -> bool {
         !self.counts_things() && (self.has(ID) || self.lower.contains('#'))
     }
 }

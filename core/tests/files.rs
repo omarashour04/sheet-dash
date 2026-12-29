@@ -375,3 +375,25 @@ fn corrections_are_remembered_for_the_same_columns() {
     memory::remember(&home, &key, &book, &options).unwrap();
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn subtotals_without_a_label_are_found_and_asked_about() {
+    let text = "Branch,Sales,Cost\nA,100,60\nB,250,90\nArea 1,350,150\nC,300,80\nD,410,75\nArea 2,710,155\n";
+    let book = csv("unnamed", text);
+    let a = analyze(&book, &Options::default()).unwrap();
+    assert_eq!((a.dataset.rows, total(column(&a, "Sales").1)), (4, 1060.0));
+    let q = a.questions.iter().find(|q| q.id == "totals").expect("asks about them");
+    let kept = analyze(&book, &q.choices[1].set).unwrap();
+    assert_eq!(kept.dataset.rows, 6);
+    assert!(!ids(&kept).contains(&"totals"));
+
+    // Small numbers often add up by chance.
+    let chance = analyze(&csv("chance", "Item,Units\na,1\nb,2\nc,3\nd,2\ne,2\nf,4\ng,1\nh,5\n"), &Options::default()).unwrap();
+    assert_eq!(chance.dataset.rows, 8);
+}
+
+#[test]
+fn a_header_with_nothing_under_it_is_named() {
+    let a = analyze(&csv("hollow", "Item,Qty,Total\na,1,\nb,2,\nc,4,\n"), &Options::default()).unwrap();
+    assert!(a.assumptions.iter().any(|x| x.id == "empty" && x.text.contains("Total")));
+}

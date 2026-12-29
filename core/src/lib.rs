@@ -34,6 +34,8 @@ mod profile;
 #[cfg(feature = "read")]
 mod read;
 #[cfg(feature = "read")]
+mod shape;
+#[cfg(feature = "read")]
 mod table;
 
 #[cfg(feature = "read")]
