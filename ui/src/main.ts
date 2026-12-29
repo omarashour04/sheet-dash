@@ -726,9 +726,14 @@ document.addEventListener('keydown', (e) => {
   }
 });
 document.addEventListener('pointerdown', (e) => {
+  const target = e.target as Node;
   document.querySelectorAll<HTMLDetailsElement>('details.pick[open]').forEach((d) => {
-    if (!d.contains(e.target as Node)) d.open = false;
+    if (!d.contains(target)) d.open = false;
   });
+  // A click anywhere else closes a side panel. Its own button is left to toggle it.
+  const outside = (panel: string, button: string) => !$(panel).hidden && !$(panel).contains(target) && !$(button).contains(target);
+  if (outside('drawer', 'assumed')) toggleDrawer(false);
+  if (outside('themes-panel', 'themes')) themePanel(false);
 });
 
 async function start() {

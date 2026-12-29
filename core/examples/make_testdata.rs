@@ -431,6 +431,10 @@ fn main() -> Result<(), XlsxError> {
     expenses(&mut rng);
     catalog(&mut rng)?;
 
+    // Doubtful on purpose, so the app has something to ask: an unclear date order, rival totals.
+    let doubtful: Vec<String> = (0..60).map(|i| format!("{}/{}/2025,B{},{},{},{}", (i * 7) % 12 + 1, (i * 5) % 12 + 1, i % 3, 100 + (i * 37) % 800, 90 + (i * 53) % 800, 5 + i % 40)).collect();
+    fs::write(dir.join("questions.csv"), format!("Date,Branch,Revenue,Total Sales,Net\n{}", doubtful.join("\n"))).unwrap();
+
     // Files that must be refused politely.
     let mut empty = Workbook::new();
     empty.add_worksheet();
