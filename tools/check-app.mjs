@@ -22,6 +22,10 @@ async function drop(name) {
   await page.run(`window.__TAURI_INTERNALS__.invoke('plugin:event|emit', { event: 'tauri://drag-drop', payload: { paths: [${JSON.stringify(file(name))}], position: { x: 1, y: 1 } } })`);
   await sleep(50);
   await page.until(`document.querySelector('#busy').hidden && document.querySelector('#reading').hidden`);
+  if (await page.run(`document.querySelector('#ask').open`)) {
+    await page.run(`document.querySelector('#ask .primary').click()`);
+    await page.until(`!document.querySelector('#board').hidden`);
+  }
 }
 const text = (selector) => page.run(`[...document.querySelectorAll(${JSON.stringify(selector)})].map((e) => e.textContent.trim()).join(' | ')`);
 

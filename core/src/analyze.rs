@@ -25,6 +25,8 @@ pub struct Options {
     pub keep_totals: bool,
     /// The column the dashboard is about.
     pub main: Option<String>,
+    /// The category it is split by first.
+    pub by: Option<String>,
 }
 
 /// One control the "What I assumed" drawer can offer.
@@ -190,9 +192,9 @@ pub fn analyze(book: &Book, options: &Options) -> Result<Analysis, Error> {
         .collect();
     let mut dataset = Dataset { rows: table.rows.len(), columns: profiles.into_iter().map(|p| p.column).collect() };
     let title = book.name.rsplit_once('.').map_or(book.name.as_str(), |(stem, _)| stem).to_string();
-    let (spec, measures) = choose::choose(&mut dataset, title, &year_only, options.main.as_deref(), &mut assumptions);
+    let choose::Chosen { spec, measures, groups } = choose::choose(&mut dataset, title, &year_only, options, &mut assumptions);
     let rival_sheets: Vec<(usize, String)> = rival_sheets.into_iter().map(|i| (i, sheets[i].clone())).collect();
-    let questions = ask::questions(&dataset, &spec, &doubts, &measures, &rival_sheets, options);
+    let questions = ask::questions(&dataset, &spec, &doubts, &measures, &groups, &rival_sheets, options);
     let measures = measures.into_iter().map(|(i, _)| dataset.columns[i].name.clone()).collect();
     let info = TableInfo { sheet: sheet.name.clone(), sheets, header_row, rows: dataset.rows, columns: table.cols.len() };
     Ok(Analysis { dataset, spec, assumptions, columns, table: info, questions, measures })

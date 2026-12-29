@@ -32,6 +32,8 @@ const env = (port, name) => ({
 const app = spawn(resolve(exe), [resolve('testdata/clean_sales.xlsx')], { env: env(9335, 'webview') });
 try {
   const page = await connect(9335);
+  await page.until("document.getElementById('ask')?.open");
+  await page.run("document.querySelector('#ask .primary').click()");
   await page.until("document.getElementById('board')?.hidden === false");
   await page.size(1280, 800);
   await page.scheme('light');

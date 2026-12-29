@@ -1,6 +1,6 @@
 //! Fixed scoring rules that pick the key numbers, charts and filters. No model, no randomness.
 
-use crate::analyze::Assumption;
+use crate::analyze::{Assumption, Options};
 use crate::dates;
 use crate::fmt::isolate;
 use crate::insights::correlation;
@@ -230,8 +230,15 @@ fn additive(data: &Dataset, measure: Option<usize>) -> bool {
     measure.is_none_or(|m| data.columns[m].agg == Agg::Sum && data.columns[m].nums().iter().all(|v| !(*v < 0.0)))
 }
 
-/// The dashboard, and every measure with its score, best first. `main` is the measure the user asked for.
-pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], main: Option<&str>, out: &mut Vec<Assumption>) -> (Spec, Vec<(usize, f64)>) {
+pub(crate) struct Chosen {
+    pub spec: Spec,
+    /// Every measure with its score, the main one first.
+    pub measures: Vec<(usize, f64)>,
+    /// Every category worth splitting by, the main one first.
+    pub groups: Vec<usize>,
+}
+
+pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], options: &Options, out: &mut Vec<Assumption>) -> Chosen {
     let rows = data.rows;
     let similar = similar_columns(data);
     if !similar.is_empty() {
@@ -250,7 +257,7 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], mai
         .map(|(i, c)| (i, measure_score(c, rows)))
         .collect();
     measures.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    if let Some(at) = main.and_then(|m| measures.iter().position(|&(i, _)| data.columns[i].name == m)) {
+    if let Some(at) = options.main.as_ref().and_then(|m| measures.iter().position(|&(i, _)| data.columns[i].name == *m)) {
         let chosen = measures.remove(at);
         measures.insert(0, chosen);
     }
@@ -270,7 +277,11 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], mai
 
     let mut groups: Vec<(usize, f64)> = data.columns.iter().enumerate().filter_map(|(i, c)| group_score(c, rows).map(|s| (i, s))).collect();
     groups.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    let groups: Vec<usize> = groups.into_iter().map(|g| g.0).collect();
+    let mut groups: Vec<usize> = groups.into_iter().map(|g| g.0).collect();
+    if let Some(at) = options.by.as_ref().and_then(|b| groups.iter().position(|&i| data.columns[i].name == *b)) {
+        let chosen = groups.remove(at);
+        groups.insert(0, chosen);
+    }
 
     // Key numbers.
     let mut kpis = Vec::new();
@@ -418,5 +429,5 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], mai
     // Filters: the date range, then the best categories.
     let room = 4 - usize::from(spec.date.is_some());
     spec.filters = groups.iter().copied().filter(|&g| distinct(&data.columns[g]) <= 50).take(room).collect();
-    (spec, scored)
+    Chosen { spec, measures: scored, groups }
 }
