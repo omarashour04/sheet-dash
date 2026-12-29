@@ -1,0 +1,179 @@
+//! The whole pipeline: pick a sheet, find its table, type the columns, choose the dashboard.
+
+use crate::choose::{self, OVERALL};
+use crate::fmt::isolate;
+use crate::model::*;
+use crate::parse::DateOrder;
+use crate::profile::{self, Profile};
+use crate::read::{Book, Error, Sheet};
+use crate::table::{self, Table};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// The user's corrections. Everything left empty is guessed.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Options {
+    /// Sheet number, from 0.
+    pub sheet: Option<usize>,
+    /// Header row counted from 1, or 0 for none.
+    pub header_row: Option<usize>,
+    pub kinds: BTreeMap<String, Kind>,
+    pub aggs: BTreeMap<String, Agg>,
+    pub date_orders: BTreeMap<String, DateOrder>,
+    pub keep_totals: bool,
+}
+
+/// One control the "What I assumed" drawer can offer.
+#[derive(Serialize, Clone, Debug)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Fix {
+    Sheet { options: Vec<String>, current: usize },
+    Header { current: usize },
+    Kind { column: String, current: Kind },
+    Agg { column: String, current: Agg },
+    DateOrder { column: String, current: DateOrder },
+    Totals { keep: bool },
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Assumption {
+    pub id: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<Fix>,
+}
+
+impl Assumption {
+    pub(crate) fn new(id: String, text: String, fix: Option<Fix>) -> Assumption {
+        Assumption { id, text, fix }
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub kind: Kind,
+    pub agg: Agg,
+    pub currency: String,
+    pub confidence: f64,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TableInfo {
+    pub sheet: String,
+    pub sheets: Vec<String>,
+    /// Counted from 1; 0 when the sheet has no header.
+    pub header_row: usize,
+    pub rows: usize,
+    pub columns: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Analysis {
+    pub dataset: Dataset,
+    pub spec: Spec,
+    pub assumptions: Vec<Assumption>,
+    pub columns: Vec<ColumnInfo>,
+    pub table: TableInfo,
+}
+
+/// How much real table a sheet holds, for picking the main one.
+fn weight(table: &Table, sheet: &Sheet) -> f64 {
+    let sample = table.rows.iter().take(200);
+    let cells = sample.len().max(1) * table.cols.len().max(1);
+    let mut full = 0;
+    let mut numbers = false;
+    for &r in sample {
+        for &c in &table.cols {
+            let cell = sheet.cell(r, c);
+            full += !cell.is_empty() as usize;
+            numbers |= matches!(cell, crate::read::Cell::Num(..) | crate::read::Cell::Date(_));
+        }
+    }
+    let density = full as f64 / cells as f64;
+    table.rows.len() as f64 * (table.cols.len() as f64).min(12.0) * density * if numbers { 1.5 } else { 1.0 } * if table.header.is_some() { 1.2 } else { 1.0 }
+}
+
+pub fn analyze(book: &Book, options: &Options) -> Result<Analysis, Error> {
+    let chosen = options.sheet.filter(|&i| i < book.sheets.len());
+    let tables: Vec<(usize, Table)> = book
+        .sheets
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| chosen.is_none_or(|c| c == *i))
+        .filter_map(|(i, s)| table::find(s, options.header_row, options.keep_totals).map(|t| (i, t)))
+        .collect();
+    let (index, table) = tables
+        .into_iter()
+        // The first of equally good sheets wins.
+        .rev()
+        .max_by(|a, b| weight(&a.1, &book.sheets[a.0]).total_cmp(&weight(&b.1, &book.sheets[b.0])))
+        .ok_or(Error::Empty)?;
+    if table.rows.is_empty() || table.cols.is_empty() {
+        return Err(Error::Empty);
+    }
+    let sheet = &book.sheets[index];
+
+    let mut assumptions = Vec::new();
+    let sheets: Vec<String> = book.sheets.iter().map(|s| s.name.clone()).collect();
+    if sheets.len() > 1 {
+        let others: Vec<String> = sheets.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, n)| isolate(n)).collect();
+        assumptions.push(Assumption::new(
+            "sheet".into(),
+            format!("Showing the sheet {}. Not shown: {}.", isolate(&sheet.name), others.join(", ")),
+            Some(Fix::Sheet { options: sheets.clone(), current: index }),
+        ));
+    }
+    let header_row = table.header.map_or(0, |h| h.1 + 1);
+    let header_text = match table.header {
+        None => "No header row was found, so the columns are numbered.".to_string(),
+        Some((top, last)) if top != last => format!("Rows {} and {} are the header, joined.", top + 1, last + 1),
+        Some(_) => format!("Row {header_row} is the header."),
+    };
+    // Only worth saying when it could have been something else.
+    let first_filled = sheet.rows.iter().position(|r| r.iter().any(|c| !c.is_empty()));
+    let plain = table.header.is_some_and(|(top, last)| top == last && Some(top) == first_filled);
+    if !plain || options.header_row.is_some() {
+        assumptions.push(Assumption::new("header".into(), header_text, Some(Fix::Header { current: header_row })));
+    }
+    if table.totals > 0 {
+        let text = if table.totals == 1 { "1 total row was set aside so nothing is counted twice.".into() } else { format!("{} total rows were set aside so nothing is counted twice.", table.totals) };
+        assumptions.push(Assumption::new("totals".into(), text, Some(Fix::Totals { keep: false })));
+    } else if options.keep_totals {
+        assumptions.push(Assumption::new("totals".into(), "Total rows are counted as ordinary rows.".into(), Some(Fix::Totals { keep: true })));
+    }
+    if table.notes > 0 || table.repeated > 0 {
+        let mut parts = Vec::new();
+        if table.notes > 0 {
+            parts.push(format!("{} note or title row{}", table.notes, if table.notes == 1 { "" } else { "s" }));
+        }
+        if table.repeated > 0 {
+            parts.push(format!("{} repeated header row{}", table.repeated, if table.repeated == 1 { "" } else { "s" }));
+        }
+        assumptions.push(Assumption::new("skipped".into(), format!("Skipped {}.", parts.join(" and ")), None));
+    }
+
+    let mut profiles: Vec<Profile> = profile::profile(sheet, &table, options, &mut assumptions);
+    // The name sheet-dash uses for its own column must stay free.
+    profiles.iter_mut().filter(|p| p.column.name == OVERALL).for_each(|p| p.column.name.push_str(" (sheet)"));
+    let columns: Vec<ColumnInfo> = profiles
+        .iter()
+        .map(|p| ColumnInfo {
+            name: p.column.name.clone(),
+            kind: p.column.kind,
+            agg: p.column.agg,
+            currency: p.column.currency.clone(),
+            confidence: p.confidence,
+            reasons: p.reasons.clone(),
+        })
+        .collect();
+    let year_only: Vec<usize> = profiles.iter().enumerate().filter(|(_, p)| p.year_only).map(|(i, _)| i).collect();
+    let mut dataset = Dataset { rows: table.rows.len(), columns: profiles.into_iter().map(|p| p.column).collect() };
+    let title = book.name.rsplit_once('.').map_or(book.name.as_str(), |(stem, _)| stem).to_string();
+    let spec = choose::choose(&mut dataset, title, &year_only, &mut assumptions);
+    let info = TableInfo { sheet: sheet.name.clone(), sheets, header_row, rows: dataset.rows, columns: table.cols.len() };
+    Ok(Analysis { dataset, spec, assumptions, columns, table: info })
+}

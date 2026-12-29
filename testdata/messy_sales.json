@@ -1,0 +1,28 @@
+{
+  "cities": 5,
+  "columns": [
+    "Order Date",
+    "Customer",
+    "City",
+    "Product",
+    "Units",
+    "Amount"
+  ],
+  "energies_rows": 45,
+  "header_row": 3,
+  "kinds": {
+    "Amount": "money",
+    "City": "place",
+    "Customer": "category",
+    "Order Date": "date",
+    "Product": "category",
+    "Units": "number"
+  },
+  "rows": 240,
+  "sheet": "Sales 2025",
+  "sums": {
+    "Amount": 1811940,
+    "Units": 1195
+  },
+  "totals_removed": 13
+}

@@ -1,0 +1,256 @@
+//! The whole pipeline against the files in `testdata/` and the answers written beside them.
+
+use serde_json::Value;
+use sheetdash_core::*;
+use std::path::PathBuf;
+
+fn data(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("testdata").join(name)
+}
+
+fn answers(name: &str) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(data(&format!("{name}.json"))).unwrap()).unwrap()
+}
+
+fn run(file: &str) -> Analysis {
+    analyze(&open(&data(file)).unwrap_or_else(|e| panic!("{file}: {e}")), &Options::default()).unwrap_or_else(|e| panic!("{file}: {e}"))
+}
+
+fn column<'a>(a: &'a Analysis, name: &str) -> (usize, &'a Column) {
+    a.dataset.columns.iter().enumerate().find(|(_, c)| c.name == name).unwrap_or_else(|| panic!("no column {name}"))
+}
+
+fn total(c: &Column) -> f64 {
+    c.nums().iter().filter(|v| v.is_finite()).sum()
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.005
+}
+
+/// Headers, types, row count and every expected total.
+fn check(file: &str, name: &str) -> (Analysis, Value) {
+    let a = run(file);
+    let want = answers(name);
+    assert_eq!(a.dataset.rows as u64, want["rows"].as_u64().unwrap(), "{file}: rows");
+    let names: Vec<&str> = a.columns.iter().map(|c| c.name.as_str()).collect();
+    let wanted: Vec<&str> = want["columns"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(names, wanted, "{file}: headers");
+    for (column_name, kind) in want["kinds"].as_object().unwrap() {
+        let kind: Kind = serde_json::from_value(kind.clone()).unwrap();
+        assert_eq!(column(&a, column_name).1.kind, kind, "{file}: type of {column_name}");
+    }
+    for (column_name, sum) in want["sums"].as_object().into_iter().flatten() {
+        let got = total(column(&a, column_name).1);
+        assert!(close(got, sum.as_f64().unwrap()), "{file}: total of {column_name} is {got}, want {sum}");
+    }
+    for (column_name, mean) in want["averages"].as_object().into_iter().flatten() {
+        let c = column(&a, column_name).1;
+        let got = total(c) / c.nums().iter().filter(|v| v.is_finite()).count() as f64;
+        assert!(close(got, mean.as_f64().unwrap()), "{file}: average of {column_name} is {got}, want {mean}");
+    }
+    if let Some(group) = want.get("groups") {
+        let (col, c) = column(&a, group["column"].as_str().unwrap());
+        let code = c.cats().0.iter().position(|w| w == group["value"].as_str().unwrap()).unwrap() as u32;
+        let filters = Filters { dates: None, cats: vec![CatFilter { col, codes: vec![code] }] };
+        let view = query(&a.dataset, &a.spec, &filters);
+        let main = view.kpis[0].value.unwrap();
+        assert!(close(main, group["sum"].as_f64().unwrap()), "{file}: filtered total is {main}, want {}", group["sum"]);
+    }
+    if let Some(currency) = want.get("currency") {
+        let money = &a.dataset.columns[a.spec.measure.filter(|&m| a.dataset.columns[m].kind == Kind::Money).unwrap_or_else(|| {
+            a.dataset.columns.iter().position(|c| c.kind == Kind::Money).unwrap()
+        })];
+        assert_eq!(money.currency, currency.as_str().unwrap(), "{file}: currency");
+    }
+    (a, want)
+}
+
+#[test]
+fn clean_sales() {
+    let (a, want) = check("clean_sales.xlsx", "clean_sales");
+    assert_eq!(a.spec.measure, Some(column(&a, "Amount").0));
+    assert_eq!(a.spec.date, Some(0));
+    assert_eq!(a.spec.step, Some(Step::Month));
+    let view = query(&a.dataset, &a.spec, &Filters::default());
+    assert!((3..=5).contains(&view.kpis.len()), "{} key numbers", view.kpis.len());
+    assert!((4..=6).contains(&view.charts.len()), "{} charts", view.charts.len());
+    assert!((2..=4).contains(&(view.filters.len() + usize::from(view.date.is_some()))));
+    assert!((3..=5).contains(&view.insights.len()));
+    let january = Filters { dates: Some([dates::days(2025, 1, 1), dates::days(2025, 1, 31)]), cats: Vec::new() };
+    let filtered = query(&a.dataset, &a.spec, &january);
+    assert!(close(filtered.kpis[0].value.unwrap(), want["january"].as_f64().unwrap()));
+}
+
+/// Filtered parts must add up to the whole, on every category filter and every month.
+#[test]
+fn parts_add_up_to_the_whole() {
+    for file in ["clean_sales.xlsx", "messy_sales.xlsx", "arabic_sales.csv", "expenses.csv", "catalog.xlsx"] {
+        let a = run(file);
+        let whole = query(&a.dataset, &a.spec, &Filters::default());
+        let main = whole.kpis[0].value.unwrap();
+        for f in &whole.filters {
+            let parts: f64 = f
+                .options
+                .iter()
+                .map(|o| {
+                    let filters = Filters { dates: None, cats: vec![CatFilter { col: f.col, codes: vec![o.code] }] };
+                    query(&a.dataset, &a.spec, &filters).kpis[0].value.unwrap_or(0.0)
+                })
+                .sum();
+            assert!(close(parts, main), "{file}: {} adds to {parts}, not {main}", f.name);
+        }
+        for chart in &whole.charts {
+            // Every chart that splits the main total must show all of it.
+            if matches!(chart.kind, ChartKind::Trend | ChartKind::Bars | ChartKind::Donut | ChartKind::Weekday) && chart.title.starts_with(&a.dataset.columns[a.spec.measure.unwrap()].name) {
+                let shown: f64 = chart.series[0].values.iter().flatten().sum();
+                assert!(close(shown, main), "{file}: {} shows {shown}, not {main}", chart.title);
+            }
+            if chart.kind == ChartKind::Stacked {
+                let shown: f64 = chart.series.iter().flat_map(|s| s.values.iter().flatten()).sum();
+                assert!(close(shown, main), "{file}: {} stacks to {shown}, not {main}", chart.title);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_chart_keeps_its_other_bars_when_filtered() {
+    let a = run("clean_sales.xlsx");
+    let (col, _) = column(&a, "Product");
+    let all = query(&a.dataset, &a.spec, &Filters::default());
+    let filtered = query(&a.dataset, &a.spec, &Filters { dates: None, cats: vec![CatFilter { col, codes: vec![0] }] });
+    let bars = |v: &View| v.charts.iter().find(|c| c.col == Some(col) && c.kind == ChartKind::Bars).map(|c| (c.items.len(), c.items.iter().filter(|i| i.selected).count())).unwrap();
+    assert_eq!(bars(&all), (8, 0));
+    assert_eq!(bars(&filtered), (8, 1));
+    assert!(filtered.rows < all.rows);
+}
+
+#[test]
+fn messy_sales() {
+    let (a, want) = check("messy_sales.xlsx", "messy_sales");
+    assert_eq!(a.table.sheet, want["sheet"].as_str().unwrap());
+    assert_eq!(a.table.header_row as u64, want["header_row"].as_u64().unwrap());
+    let totals = a.assumptions.iter().find(|x| x.id == "totals").unwrap();
+    assert!(totals.text.starts_with(&want["totals_removed"].to_string()), "{}", totals.text);
+    // Three spellings of each city became one.
+    let (_, city) = column(&a, "City");
+    assert_eq!(city.cats().0.len() as u64, want["cities"].as_u64().unwrap());
+    // A customer called "Total Energies" is not a total row.
+    let (_, customer) = column(&a, "Customer");
+    let (words, codes) = customer.cats();
+    let energies = words.iter().position(|w| w == "Total Energies").expect("Total Energies survived") as u32;
+    assert_eq!(codes.iter().filter(|&&c| c == energies).count() as u64, want["energies_rows"].as_u64().unwrap());
+}
+
+#[test]
+fn totals_can_be_kept() {
+    let book = open(&data("messy_sales.xlsx")).unwrap();
+    let kept = analyze(&book, &Options { keep_totals: true, ..Options::default() }).unwrap();
+    let want = answers("messy_sales");
+    assert!(kept.dataset.rows as u64 > want["rows"].as_u64().unwrap());
+}
+
+#[test]
+fn corrections_rebuild_without_rereading() {
+    let book = open(&data("messy_sales.xlsx")).unwrap();
+    let mut options = Options::default();
+    options.kinds.insert("Units".into(), Kind::Category);
+    options.aggs.insert("Amount".into(), Agg::Average);
+    let a = analyze(&book, &options).unwrap();
+    assert_eq!(column(&a, "Units").1.kind, Kind::Category);
+    assert_eq!(column(&a, "Amount").1.agg, Agg::Average);
+    let other = analyze(&book, &Options { sheet: Some(0), header_row: Some(0), ..Options::default() }).unwrap();
+    assert_eq!(other.table.sheet, "Read me");
+    assert_eq!(other.table.header_row, 0);
+}
+
+#[test]
+fn arabic_sales() {
+    let (a, want) = check("arabic_sales.csv", "arabic_sales");
+    assert_eq!(a.spec.rtl, want["rtl"].as_bool().unwrap());
+    assert!(a.assumptions.iter().any(|x| x.id == "totals"));
+}
+
+#[test]
+fn grades() {
+    let (a, _) = check("grades.xlsx", "grades");
+    let view = query(&a.dataset, &a.spec, &Filters::default());
+    assert!(view.charts.iter().any(|c| c.kind == ChartKind::Compare));
+    assert!(view.kpis.iter().all(|k| !k.label.starts_with("Total")), "scores are never summed");
+}
+
+#[test]
+fn expenses() {
+    let (a, want) = check("expenses.csv", "expenses");
+    let note = a.assumptions.iter().find(|x| x.id == "currency-column").unwrap();
+    assert!(note.text.contains(&format!("{} rows", want["left_out"])), "{}", note.text);
+}
+
+#[test]
+fn catalog_without_dates() {
+    let (a, _) = check("catalog.xlsx", "catalog");
+    assert_eq!(a.spec.date, None);
+    let view = query(&a.dataset, &a.spec, &Filters::default());
+    assert!(view.date.is_none());
+    assert!(view.charts.len() >= 3);
+}
+
+#[test]
+fn old_xls_reads_like_the_xlsx() {
+    let (a, b) = (run("old_format.xls"), run("clean_sales.xlsx"));
+    assert_eq!(a.dataset.rows, b.dataset.rows);
+    assert!(close(total(column(&a, "Amount").1), total(column(&b, "Amount").1)));
+}
+
+#[test]
+fn bad_files_give_friendly_errors() {
+    let error = |f: &str| open(&data(f)).and_then(|b| analyze(&b, &Options::default())).err().unwrap_or_else(|| panic!("{f} should fail"));
+    assert!(matches!(error("empty.xlsx"), Error::Empty));
+    assert!(matches!(error("empty.csv"), Error::Empty));
+    assert!(matches!(error("broken.xlsx"), Error::Broken));
+    assert!(matches!(error("password.xlsx"), Error::Password));
+    assert!(matches!(error("nothing-here.xlsx"), Error::Missing));
+    assert!(matches!(error("clean_sales.json"), Error::Unsupported(_)));
+}
+
+/// Damaged in any way, a file is refused or read, never a crash.
+#[test]
+fn damaged_files_never_crash() {
+    let dir = std::env::temp_dir().join(format!("sheetdash-damaged-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["clean_sales.xlsx", "old_format.xls", "expenses.csv"] {
+        let bytes = std::fs::read(data(name)).unwrap();
+        let ext = name.rsplit('.').next().unwrap();
+        for i in 1..24 {
+            let mut broken = bytes.clone();
+            if i % 2 == 0 {
+                broken.truncate(bytes.len() * i / 24);
+            } else {
+                for k in 0..200 {
+                    let at = (bytes.len() * i / 24 + k * 37) % bytes.len();
+                    broken[at] = broken[at].wrapping_mul(31).wrapping_add(k as u8);
+                }
+            }
+            let path = dir.join(format!("{i}.{ext}"));
+            std::fs::write(&path, &broken).unwrap();
+            if let Ok(book) = open(&path) {
+                if let Ok(a) = analyze(&book, &Options::default()) {
+                    query(&a.dataset, &a.spec, &Filters::default());
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Looking at a file must leave it exactly as it was.
+#[test]
+fn source_is_never_modified() {
+    let path = data("messy_sales.xlsx");
+    let before = (std::fs::read(&path).unwrap(), std::fs::metadata(&path).unwrap().modified().unwrap());
+    let a = run("messy_sales.xlsx");
+    query(&a.dataset, &a.spec, &Filters::default());
+    assert_eq!(std::fs::read(&path).unwrap(), before.0);
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before.1);
+}

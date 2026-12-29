@@ -1,0 +1,28 @@
+{
+  "averages": {
+    "Attendance %": 84.94166666666666,
+    "English": 69.8,
+    "Math": 73.375,
+    "Overall average": 72.68611111111112,
+    "Science": 74.88333333333334
+  },
+  "columns": [
+    "Student ID",
+    "Student Name",
+    "Class",
+    "Math",
+    "Science",
+    "English",
+    "Attendance %"
+  ],
+  "kinds": {
+    "Attendance %": "percent",
+    "Class": "category",
+    "English": "number",
+    "Math": "number",
+    "Science": "number",
+    "Student ID": "id",
+    "Student Name": "text"
+  },
+  "rows": 120
+}

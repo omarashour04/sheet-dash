@@ -1,0 +1,32 @@
+//! Reads a spreadsheet, works out what it holds and calculates its dashboard. No UI code.
+//!
+//! `query` is the one function that answers everything on screen. The app calls it natively and
+//! the exported file calls it through WebAssembly, so the two cannot disagree.
+
+pub mod dates;
+pub mod export;
+pub mod fmt;
+mod insights;
+pub mod model;
+mod query;
+
+pub use model::*;
+pub use query::query;
+
+#[cfg(feature = "read")]
+mod analyze;
+#[cfg(feature = "read")]
+mod choose;
+#[cfg(feature = "read")]
+pub mod parse;
+#[cfg(feature = "read")]
+mod profile;
+#[cfg(feature = "read")]
+mod read;
+#[cfg(feature = "read")]
+mod table;
+
+#[cfg(feature = "read")]
+pub use analyze::{analyze, Analysis, Assumption, ColumnInfo, Fix, Options, TableInfo};
+#[cfg(feature = "read")]
+pub use read::{open, Book, Error};

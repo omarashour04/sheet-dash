@@ -1,0 +1,10 @@
+[workspace]
+members = ["core", "cli", "wasm"]
+resolver = "2"
+
+[profile.release]
+strip = true
+
+# The export's calculation module: small matters more than fast
+[profile.release.package.sheetdash-wasm]
+opt-level = "s"

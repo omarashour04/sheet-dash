@@ -1,0 +1,12 @@
+[package]
+name = "sheetdash-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "sheetdash"
+path = "src/main.rs"
+
+[dependencies]
+sheetdash-core = { path = "../core" }
+serde_json = "1"

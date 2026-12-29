@@ -1,0 +1,32 @@
+{
+  "columns": [
+    "Date",
+    "Order ID",
+    "City",
+    "Product",
+    "Units",
+    "Unit Price",
+    "Amount"
+  ],
+  "currency": "EGP",
+  "groups": {
+    "column": "City",
+    "sum": 1999270,
+    "value": "Cairo"
+  },
+  "january": 436320,
+  "kinds": {
+    "Amount": "money",
+    "City": "place",
+    "Date": "date",
+    "Order ID": "id",
+    "Product": "category",
+    "Unit Price": "money",
+    "Units": "number"
+  },
+  "rows": 600,
+  "sums": {
+    "Amount": 3927010,
+    "Units": 3043
+  }
+}

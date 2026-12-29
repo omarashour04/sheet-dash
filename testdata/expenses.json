@@ -1,0 +1,28 @@
+{
+  "columns": [
+    "Date",
+    "Category",
+    "Description",
+    "Amount",
+    "Currency",
+    "Payment Method"
+  ],
+  "currency": "EGP",
+  "groups": {
+    "column": "Category",
+    "sum": 10180.51,
+    "value": "Food"
+  },
+  "kinds": {
+    "Amount": "money",
+    "Category": "category",
+    "Currency": "text",
+    "Date": "date",
+    "Payment Method": "category"
+  },
+  "left_out": 9,
+  "rows": 200,
+  "sums": {
+    "Amount": 268001.6
+  }
+}

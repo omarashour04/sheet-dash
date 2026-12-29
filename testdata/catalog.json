@@ -1,0 +1,28 @@
+{
+  "averages": {
+    "Price": 189.73587500000002
+  },
+  "columns": [
+    "SKU",
+    "Product Name",
+    "Category",
+    "Supplier",
+    "Price",
+    "Stock",
+    "Rating"
+  ],
+  "currency": "$",
+  "kinds": {
+    "Category": "category",
+    "Price": "money",
+    "Product Name": "text",
+    "Rating": "number",
+    "SKU": "id",
+    "Stock": "number",
+    "Supplier": "category"
+  },
+  "rows": 80,
+  "sums": {
+    "Stock": 4877
+  }
+}
