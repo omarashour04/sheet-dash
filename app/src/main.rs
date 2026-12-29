@@ -34,6 +34,8 @@ pub(crate) struct Current {
     open: Mutex<Option<Arc<Open>>>,
     /// Where the next export goes, as chosen in the save window.
     pub(crate) target: Mutex<Option<(save::Format, PathBuf)>>,
+    /// What "Forget everything" removed, for undo.
+    pub(crate) forgotten: Mutex<Vec<memory::Forgotten>>,
     /// The language chosen in Settings, and the one Windows is in.
     pub(crate) speak: Mutex<Speak>,
 }
@@ -250,6 +252,7 @@ fn main() {
             settings::settings,
             settings::set_language,
             settings::forget,
+            settings::unforget,
             pick,
             save::choose_export,
             save::emulate,

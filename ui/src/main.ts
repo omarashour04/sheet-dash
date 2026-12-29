@@ -5,6 +5,7 @@ import { appBackend, exportBackend, type Backend, type Job } from './backend';
 import * as charts from './charts';
 import { editor, fresh } from './editor';
 import { askExport, type Choice, type Format } from './exporting';
+import { History, type Step } from './history';
 import * as format from './format';
 import { lang, phrase, setLanguage, systemLanguage, t, type Word } from './i18n';
 import { progress, sunset } from './scene';
@@ -31,6 +32,7 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 /** Small pictures for the buttons, drawn in square "pixels". */
 const icon = (path: string) => `<svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" shape-rendering="crispEdges"><path fill="currentColor" d="${path}"/></svg>`;
 const EXPORT_ICON = icon('M7 1h2v7h2v2H9v2H7v-2H5V8h2zM2 9h2v4h8V9h2v6H2z');
+const UNDO_PATH = 'M6 2v3h6v2h2v6h-2v2H6v-2h6V7H6v3L2 6z';
 const GEAR_ICON = icon('M6 1h4v2h2v1h2v3h-1v2h1v3h-2v1h-2v2H6v-2H4v-1H2V9h1V7H2V4h2V3h2zm0 5v4h4V6z');
 
 const embedded = document.getElementById('data');
@@ -44,6 +46,8 @@ $('root').innerHTML = `
   <nav>
     <button id="open" hidden></button>
     <button id="assumed" hidden aria-controls="drawer"><span></span> <b id="count"></b></button>
+    <button id="undo" class="icon" hidden disabled>${icon(UNDO_PATH)}</button>
+    <button id="redo" class="icon turned" hidden disabled>${icon(UNDO_PATH)}</button>
     <button id="export" class="primary icon" hidden>${EXPORT_ICON}</button>
     <button id="gear" class="icon" hidden aria-controls="settings">${GEAR_ICON}</button>
     <button id="theme" hidden></button>
@@ -76,6 +80,7 @@ $('root').innerHTML = `
 <aside id="editor" class="drawer" hidden></aside>
 <dialog id="ask"></dialog>
 <div id="busy" hidden></div>
+<div id="toast" role="status" hidden></div>
 <dialog id="export-window" aria-labelledby="export-title"></dialog>`;
 
 let backend: Backend;
@@ -122,15 +127,61 @@ function applyMode() {
   drawCharts(true);
 }
 
-function setMode(next: Mode) {
+function showMode(next: Mode) {
   keep('theme', next === 'system' ? null : next);
   applyMode();
 }
 
-function setStill(off: boolean) {
+function showStill(off: boolean) {
   keep('motion', off ? 'off' : null);
   document.documentElement.toggleAttribute('data-still', off);
   drawCharts(true);
+}
+
+function setMode(next: Mode) {
+  const before = mode();
+  if (before === next) return;
+  showMode(next);
+  record({ file: false, back: async () => redraft(() => showMode(before)), forth: async () => redraft(() => showMode(next)) });
+}
+
+function setStill(off: boolean) {
+  const before = stored('motion') === 'off';
+  if (before === off) return;
+  showStill(off);
+  record({ file: false, back: async () => redraft(() => showStill(before)), forth: async () => redraft(() => showStill(off)) });
+}
+
+// ---------- undo ----------
+
+const steps = new History(showSteps, (e) => notice(String(e)));
+const record = (step: Step) => steps.add(step);
+
+function showSteps() {
+  $<HTMLButtonElement>('undo').disabled = !steps.canUndo;
+  $<HTMLButtonElement>('redo').disabled = !steps.canRedo;
+}
+
+/** A change to how things look, with the Settings page redrawn if it is open. */
+function redraft(change: () => void) {
+  change();
+  if (!$('settings').hidden) void showSettings(page());
+}
+
+let toastTimer = 0;
+
+/** A short note at the bottom with a way to take the last thing back. */
+function toast(word: Word | null) {
+  clearTimeout(toastTimer);
+  $('toast').hidden = !word;
+  if (!word) return;
+  const back = el('button', { type: 'button', className: 'primary' }, t('bringBack'));
+  back.onclick = () => {
+    toast(null);
+    void steps.undo();
+  };
+  $('toast').replaceChildren(el('span', {}, t(word)), back);
+  toastTimer = setTimeout(() => toast(null), 10000);
 }
 
 // ---------- language ----------
@@ -152,7 +203,7 @@ function speak(next: 'en' | 'ar') {
   $('status').textContent = note ? t(note.word, ...note.values) : '';
   $('open').textContent = t('open');
   $('assumed').querySelector('span')!.textContent = t('assumed');
-  for (const [id, word] of [['export', 'export'], ['gear', 'settings']] as [string, Word][]) {
+  for (const [id, word] of [['export', 'export'], ['gear', 'settings'], ['undo', 'undo'], ['redo', 'redo']] as [string, Word][]) {
     $(id).dataset.tip = t(word);
     $(id).setAttribute('aria-label', t(word));
   }
@@ -354,7 +405,7 @@ function buildEditor() {
       move: swap,
       remove: () => {
         edit(null);
-        void arrange(list.filter((_, n) => n !== i));
+        void arrange(list.filter((_, n) => n !== i)).then(() => toast('removed'));
       },
       close: () => edit(null),
     }),
@@ -382,14 +433,28 @@ function buildChartTools() {
   tools.replaceChildren(add, reset);
 }
 
-/** Puts a new arrangement of charts on screen, keeping the filters and the place in the page. */
+/** Changes the arrangement of charts and keeps the change so it can be undone. */
 async function arrange(list: Chart[] | null) {
+  if (!dash) return;
+  const before = dash.shaped ? structuredClone(dash.spec.charts) : null;
+  const after = list && structuredClone(list);
+  if (!(await rearrange(list))) return;
+  const again = async (to: Chart[] | null) => {
+    if (to?.length !== dash?.spec.charts.length) edit(null);
+    toast(null);
+    if (!(await rearrange(to))) throw new Error($('notice').textContent ?? '');
+  };
+  record({ file: true, back: () => again(before), forth: () => again(after) });
+}
+
+/** Puts a new arrangement of charts on screen, keeping the filters and the place in the page. */
+async function rearrange(list: Chart[] | null): Promise<boolean> {
   const mine = ++request;
   const at = $('main').scrollTop;
   try {
     const next = await backend.host!.setCharts(list, options);
     const shown = filters.dates || filters.cats.length ? await backend.query(filters) : next.view;
-    if (mine !== request) return;
+    if (mine !== request) return false;
     dash = next;
     view = shown;
     // The cards are new, but this is not a new dashboard: they don't rise in again.
@@ -402,9 +467,11 @@ async function arrange(list: Chart[] | null) {
     cards.forEach((c, n) => c.node.classList.toggle('editing', n === editing));
     buildEditor();
     notice('');
+    return true;
   } catch (e) {
     notice(String(e));
     buildEditor();
+    return false;
   }
 }
 
@@ -463,9 +530,21 @@ function drawCharts(replace: boolean) {
 
 const sameCodes = (a: number[], b: number[]) => a.length === b.length && a.every((v) => b.includes(v));
 
+/** Puts filters on screen, ticks and all. */
+function showFilters(next: Filters) {
+  filters = next;
+  return refresh();
+}
+
+function changeFilters(next: Filters) {
+  const before = filters;
+  if (JSON.stringify(before) === JSON.stringify(next)) return;
+  void showFilters(next);
+  record({ file: true, back: () => showFilters(before), forth: () => showFilters(next) });
+}
+
 function setCodes(col: number, codes: number[]) {
-  filters = { ...filters, cats: [...filters.cats.filter((c) => c.col !== col), ...(codes.length ? [{ col, codes }] : [])] };
-  void refresh();
+  changeFilters({ ...filters, cats: [...filters.cats.filter((c) => c.col !== col), ...(codes.length ? [{ col, codes }] : [])] });
 }
 
 /** Clicking a bar or slice chooses it; clicking it again lets go. */
@@ -475,8 +554,7 @@ function toggleCodes(col: number, codes: number[]) {
 }
 
 function setDates(range: [number, number] | null) {
-  filters = { ...filters, dates: range };
-  void refresh();
+  changeFilters({ ...filters, dates: range });
 }
 
 function wireClicks(chart: charts.echarts.ECharts, i: number) {
@@ -567,10 +645,7 @@ function buildFilters(first: View) {
     });
   }
   const clear = el('button', { className: 'quiet', type: 'button', hidden: true }, t('clearFilters'));
-  clear.onclick = () => {
-    filters = { dates: null, cats: [] };
-    void refresh();
-  };
+  clear.onclick = () => changeFilters({ dates: null, cats: [] });
   const shown = el('span', { className: 'shown' });
   filterControls.push({
     sync(next) {
@@ -630,6 +705,8 @@ function show(next: Dashboard) {
   $('assumed').hidden = false;
   $('open').hidden = !backend.host;
   $('export').hidden = !backend.host;
+  $('undo').hidden = false;
+  $('redo').hidden = false;
 
   // Replaying the entrance needs the cards to be new nodes.
   view = next.view;
@@ -646,7 +723,7 @@ function show(next: Dashboard) {
 // ---------- questions ----------
 
 /** Asks everything in one popup before the dashboard is made. `seen` holds what was already asked. */
-function askFirst(next: Dashboard, seen = new Set<string>()) {
+function askFirst(next: Dashboard, seen = new Set<string>(), from = dash ? { options: structuredClone(options), filters } : null) {
   request++;
   toggleDrawer(false);
   edit(null);
@@ -656,7 +733,7 @@ function askFirst(next: Dashboard, seen = new Set<string>()) {
   if (dash !== next) {
     dash = null;
     heading(next);
-    for (const id of ['board', 'assumed', 'export', 'open']) $(id).hidden = true;
+    for (const id of ['board', 'assumed', 'export', 'open', 'undo', 'redo']) $(id).hidden = true;
     $('drop').hidden = false;
     $('drop').classList.add('asking');
   }
@@ -696,8 +773,11 @@ function askFirst(next: Dashboard, seen = new Set<string>()) {
       const made = await backend.host!.refix(options);
       if (mine !== request) return;
       // An answer can raise a new doubt, such as when another sheet was chosen.
-      if (made.questions?.some((q) => !seen.has(q.id))) askFirst(made, seen);
-      else show(made);
+      if (made.questions?.some((q) => !seen.has(q.id))) askFirst(made, seen, from);
+      else {
+        show(made);
+        if (from) recordCorrection(from.options, from.filters);
+      }
     } catch (error) {
       options = before;
       go.disabled = false;
@@ -752,14 +832,31 @@ function select<T extends string | number>(label: string, choices: [T, string][]
   return node;
 }
 
+/** Puts earlier or later corrections back, with the filters that went with them. */
+async function recorrect(to: Options, shownWith: Filters) {
+  const next = await backend.host!.refix(to);
+  options = structuredClone(to);
+  show(next);
+  await showFilters(shownWith);
+}
+
+function recordCorrection(before: Options, filtered: Filters) {
+  const after = structuredClone(options);
+  if (JSON.stringify(before) === JSON.stringify(after)) return;
+  record({ file: true, back: () => recorrect(before, filtered), forth: () => recorrect(after, { dates: null, cats: [] }) });
+}
+
 /** Rebuilds the dashboard with a correction, from the rows already in memory. */
 async function correct(change: (o: Options) => void) {
   const before = structuredClone(options);
+  const filtered = filters;
   change(options);
   const mine = ++request;
   try {
     const next = await backend.host!.refix(options);
-    if (mine === request) show(next);
+    if (mine !== request) return;
+    show(next);
+    recordCorrection(before, filtered);
   } catch (e) {
     options = before;
     notice(String(e));
@@ -872,6 +969,8 @@ async function load(path: string) {
   try {
     const next = await backend.host!.load(path);
     if (mine !== request) return;
+    steps.forgetFile();
+    toast(null);
     options = next.options ?? freshOptions();
     speak(next.spec.lang);
     status(next.remembered ? 'lastAnswers' : null);
@@ -1037,6 +1136,7 @@ const page = (): Page => ({
   relabel,
   close: closeSettings,
   notice,
+  record,
 });
 
 function openSettings() {
@@ -1071,6 +1171,8 @@ $('open').onclick = () => void pick();
 $('choose').onclick = () => void pick();
 $('export').onclick = () => askExport($<HTMLDialogElement>('export-window'), dash?.exportColumns ?? [], (choice) => void runExport(choice));
 $('notice').onclick = () => notice('');
+$('undo').onclick = () => void steps.undo();
+$('redo').onclick = () => void steps.redo();
 $('gear').onclick = () => ($('settings').hidden ? openSettings() : closeSettings());
 
 document.addEventListener('keydown', (e) => {
@@ -1080,7 +1182,14 @@ document.addEventListener('keydown', (e) => {
     closeSettings();
     document.querySelectorAll<HTMLDetailsElement>('details.pick[open]').forEach((d) => (d.open = false));
   }
-  if (e.ctrlKey && e.key.toLowerCase() === 'o' && backend.host) {
+  // By the key's place, so it works on an Arabic keyboard too. A text box keeps its own undo.
+  const typing = (e.target as Element).matches?.('input[type=text], input[type=number], textarea');
+  if (e.ctrlKey && (e.code === 'KeyZ' || e.code === 'KeyY') && !typing && !document.querySelector('dialog[open]')) {
+    e.preventDefault();
+    toast(null);
+    void (e.code === 'KeyY' || e.shiftKey ? steps.redo() : steps.undo());
+  }
+  if (e.ctrlKey && e.code === 'KeyO' && backend.host) {
     e.preventDefault();
     void pick();
   }
@@ -1093,8 +1202,8 @@ document.addEventListener('pointerdown', (e) => {
   // A click anywhere else closes a side panel. Its own button is left to toggle it.
   const outside = (panel: string, button: string) => !$(panel).hidden && !$(panel).contains(target) && !$(button).contains(target);
   if (outside('drawer', 'assumed')) toggleDrawer(false);
-  // The buttons that open the chart panel look after it themselves.
-  if (!$('editor').hidden && !$('editor').contains(target) && !(target as Element).closest?.('.edit-chart')) edit(null);
+  // The buttons that open the chart panel look after it themselves, and undo leaves it open.
+  if (!$('editor').hidden && !$('editor').contains(target) && !(target as Element).closest?.('.edit-chart, #undo, #redo')) edit(null);
 });
 
 async function start() {
@@ -1110,7 +1219,7 @@ async function start() {
   backend = appBackend();
   resting = (await backend.host!.settings()).lang;
   speak(resting);
-  setupThemes({ host: backend.host, redraw: () => drawCharts(true), notice });
+  setupThemes({ host: backend.host, redraw: () => drawCharts(true), notice, record });
   $('gear').hidden = false;
   $('drop').hidden = false;
   backend.host!.onDrag((over, path) => {

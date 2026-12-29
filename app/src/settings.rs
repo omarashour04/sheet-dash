@@ -47,9 +47,23 @@ pub fn set_language(current: State<'_, Current>, choice: LangChoice) -> Result<S
     Ok(read(&current))
 }
 
-/// Forgets every saved correction and chart arrangement.
+/// Forgets every saved correction and chart arrangement. It is kept in memory until the window
+/// closes, so it can be undone.
 #[tauri::command]
 pub fn forget(current: State<'_, Current>) -> Result<Settings, String> {
-    memory::forget_all(&library::home())?;
+    let taken = memory::forget_all(&library::home())?;
+    if let Ok(mut kept) = current.forgotten.lock() {
+        kept.push(taken);
+    }
+    Ok(read(&current))
+}
+
+/// Takes back the last `forget`.
+#[tauri::command]
+pub fn unforget(current: State<'_, Current>) -> Result<Settings, String> {
+    let taken = current.forgotten.lock().ok().and_then(|mut kept| kept.pop());
+    if let Some(taken) = taken {
+        memory::restore(&library::home(), &taken)?;
+    }
     Ok(read(&current))
 }

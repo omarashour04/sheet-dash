@@ -1,5 +1,6 @@
 // The Settings page: language, appearance, themes, AI, what is remembered.
 import type { Host } from './backend';
+import type { Step } from './history';
 import { t, type Lang } from './i18n';
 import { aiSection, showThemes } from './themes';
 import type { Settings } from './types';
@@ -17,6 +18,8 @@ export interface Page {
   relabel(settings: Settings): Promise<void>;
   close(): void;
   notice(text: string): void;
+  /** Keeps a change so it can be undone. */
+  record(step: Step): void;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial<HTMLElementTagNameMap[K]> = {}, ...children: (Node | string)[]) {
@@ -52,13 +55,15 @@ export async function showSettings(page: Page) {
   const back = el('button', { type: 'button', className: 'primary' }, t('back'));
   back.onclick = page.close;
 
+  const speakIn = async (choice: 'auto' | Lang) => {
+    await page.relabel(await page.host.setLanguage(choice));
+    if (!box.hidden) await showSettings(page);
+  };
   const language = pick<'auto' | Lang>(t('language'), [['auto', t('automatic')], ['en', 'English'], ['ar', 'العربية']], settings.language, (choice) => {
-    void page.host
-      .setLanguage(choice)
-      .then(async (next) => {
-        await page.relabel(next);
-        again();
-      })
+    const before = settings.language;
+    if (choice === before) return;
+    speakIn(choice)
+      .then(() => page.record({ file: false, back: () => speakIn(before), forth: () => speakIn(choice) }))
       .catch((e) => page.notice(String(e)));
   });
 
@@ -70,7 +75,13 @@ export async function showSettings(page: Page) {
       forget.textContent = t('forgetSure');
       return;
     }
-    void page.host.forget().then(again).catch((e) => page.notice(String(e)));
+    const run = async (work: () => Promise<unknown>) => {
+      await work();
+      if (!box.hidden) await showSettings(page);
+    };
+    run(() => page.host.forget())
+      .then(() => page.record({ file: false, back: () => run(() => page.host.unforget()), forth: () => run(() => page.host.forget()) }))
+      .catch((e) => page.notice(String(e)));
   };
 
   const card = (title: string, ...children: Node[]) => el('section', { className: 'card' }, el('h3', {}, title), ...children);

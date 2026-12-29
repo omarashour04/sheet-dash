@@ -40,6 +40,8 @@ export interface Host {
   setLanguage(choice: 'auto' | Lang): Promise<Settings>;
   /** Forgets every saved correction and chart arrangement. */
   forget(): Promise<Settings>;
+  /** Takes back the last `forget`. */
+  unforget(): Promise<Settings>;
 }
 
 export interface Backend {
@@ -70,6 +72,7 @@ export function appBackend(): Backend {
       settings: () => invoke<Settings>('settings', { system: systemLanguage() }),
       setLanguage: (choice) => invoke<Settings>('set_language', { choice }),
       forget: () => invoke<Settings>('forget'),
+      unforget: () => invoke<Settings>('unforget'),
       onDrag(handler) {
         void getCurrentWebview().onDragDropEvent(({ payload }) => {
           if (payload.type === 'enter' || payload.type === 'over') handler(true, null);

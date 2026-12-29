@@ -131,13 +131,29 @@ pub fn recall_charts(home: &Path, key: &[String], data: &Dataset, spec: &Spec) -
     Some(charts.collect())
 }
 
+/// What `forget_all` removed, so that it can be put back.
+pub struct Forgotten(Vec<(&'static str, String)>);
+
 /// Forgets every saved correction and chart arrangement.
-pub fn forget_all(home: &Path) -> Result<(), String> {
+pub fn forget_all(home: &Path) -> Result<Forgotten, String> {
+    let mut taken = Forgotten(Vec::new());
     for name in ["corrections.json", "charts.json"] {
-        match fs::remove_file(home.join(name)) {
+        let path = home.join(name);
+        if let Ok(text) = fs::read_to_string(&path) {
+            taken.0.push((name, text));
+        }
+        match fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("Couldn't forget: {e}")),
             _ => {}
         }
+    }
+    Ok(taken)
+}
+
+/// Puts back what was forgotten.
+pub fn restore(home: &Path, forgotten: &Forgotten) -> Result<(), String> {
+    for (name, text) in &forgotten.0 {
+        write(home, &home.join(name), text.clone()).map_err(|e| format!("Couldn't put it back: {e}"))?;
     }
     Ok(())
 }

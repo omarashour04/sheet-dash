@@ -1,5 +1,6 @@
 // The colour themes and the AI connection, shown on the Settings page. Rust checks colours and works out the rest.
 import type { Host } from './backend';
+import type { Step } from './history';
 import { t, type Word } from './i18n';
 import type { Resolved, Theme, ThemeMode, Themes } from './types';
 
@@ -9,6 +10,8 @@ interface Setup {
   fixed?: Resolved | null;
   redraw(): void;
   notice(text: string): void;
+  /** Keeps a change so it can be undone. */
+  record?(step: Step): void;
 }
 
 let setup: Setup;
@@ -75,11 +78,37 @@ export function showThemes(open: boolean) {
 
 export const reloadThemes = () => reload().then(() => void (box() && build()));
 
+/** Which theme is chosen and what the user's own themes hold: enough to put them back. */
+const snapshot = () => ({ current: chosen?.id ?? '', own: all.filter((t) => !t.builtIn).map((t) => ({ id: t.id, theme: structuredClone(t.theme) })) });
+
+async function restore(wanted: ReturnType<typeof snapshot>) {
+  const host = setup.host!;
+  await reload();
+  for (const now of snapshot().own) {
+    if (!wanted.own.some((w) => w.id === now.id)) await host.deleteTheme(now.id);
+  }
+  await reload();
+  const present = snapshot().own;
+  for (const w of wanted.own) {
+    const now = present.find((p) => p.id === w.id);
+    if (!now || JSON.stringify(now.theme) !== JSON.stringify(w.theme)) await host.saveTheme(w.theme);
+  }
+  await host.useTheme(wanted.current);
+  draft = null;
+  await reload();
+  if (box()) build();
+}
+
 /** Runs a theme action, saying what went wrong instead of failing silently. */
 async function act(work: () => Promise<void>) {
+  const before = snapshot();
   try {
     await work();
     build();
+    const after = snapshot();
+    if (JSON.stringify(before) !== JSON.stringify(after)) {
+      setup.record?.({ file: false, back: () => restore(before), forth: () => restore(after) });
+    }
   } catch (e) {
     setup.notice(String(e));
   }

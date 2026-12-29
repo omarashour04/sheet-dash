@@ -167,6 +167,12 @@ const WORDS = {
   copyByHand: ['Select the text and press Ctrl+C', 'حدّد النص واضغط Ctrl+C'],
   damaged: ['The data in this file is damaged.', 'البيانات في هذا الملف تالفة.'],
 
+  // Undo
+  undo: ['Undo (Ctrl+Z)', 'تراجع (Ctrl+Z)'],
+  redo: ['Redo (Ctrl+Y)', 'إعادة (Ctrl+Y)'],
+  removed: ['Chart removed.', 'أُزيل المخطط.'],
+  bringBack: ['Bring it back', 'أعده'],
+
   // Changing charts
   edit: ['Change', 'تعديل'],
   editChart: ['Change chart', 'تعديل المخطط'],
