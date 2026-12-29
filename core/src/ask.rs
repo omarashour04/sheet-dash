@@ -7,11 +7,15 @@ use crate::fmt::{self, isolate};
 use crate::lang::{self, ltr, Lang};
 use crate::model::*;
 use crate::parse::DateOrder;
+use crate::shape::Origin;
+use crate::read::Sheet;
 use crate::profile::{fold_arabic, Adding, UnclearDate};
 use serde::Serialize;
 
 /// Few enough to answer at a glance.
 const MOST: usize = 5;
+/// Room for a sheet per month, and all of them together.
+const MOST_SHEETS: usize = 16;
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Question {
@@ -45,8 +49,26 @@ fn choice(label: impl Into<String>, guess: bool, change: impl FnOnce(&mut Option
     Choice { label: label.into(), guess, set }
 }
 
+/// What a sheet is called in the question. The ones sheet-dash made say what they are.
+fn sheet_label(sheet: &Sheet, lang: Lang) -> String {
+    match &sheet.origin {
+        Origin::Together { members, .. } => match lang {
+            Lang::En => format!("{} sheets together: {}", members.len(), isolate(&sheet.name)),
+            Lang::Ar => format!("الأوراق معًا (عددها {}): {}", ltr(members.len()), isolate(&sheet.name)),
+        },
+        Origin::Linked { base, links, .. } => {
+            let from: Vec<String> = links.iter().map(|l| isolate(&l.sheet)).collect();
+            match lang {
+                Lang::En => format!("{} with names from {}", isolate(base), from.join(", ")),
+                Lang::Ar => format!("{} مع الأسماء من {}", isolate(base), from.join("، ")),
+            }
+        }
+        _ => isolate(&sheet.name),
+    }
+}
+
 /// "Jan" or "March 2025", but not "Maria" or "Mark".
-fn is_month(name: &str) -> bool {
+pub(crate) fn is_month(name: &str) -> bool {
     const FULL: [&str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
     const ARABIC: [&str; 12] = ["يناير", "فبراير", "مارس", "ابريل", "مايو", "يونيو", "يوليو", "اغسطس", "سبتمبر", "اكتوبر", "نوفمبر", "ديسمبر"];
     let name = fold_arabic(&name.to_lowercase());
@@ -101,7 +123,7 @@ fn add_or_average(data: &Dataset, cols: &[usize], doubt: &Adding, lang: Lang) ->
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn questions(data: &Dataset, spec: &Spec, doubts: &[Doubt], measures: &[(usize, f64)], groups: &[usize], sheets: &[(usize, String)], options: &Options, lang: Lang) -> Vec<Question> {
+pub(crate) fn questions(data: &Dataset, spec: &Spec, doubts: &[Doubt], measures: &[(usize, f64)], groups: &[usize], sheets: &[(usize, &Sheet)], unnamed_totals: usize, options: &Options, lang: Lang) -> Vec<Question> {
     let mut out = Vec::new();
 
     // Asked alone: every other question depends on the sheet.
@@ -109,9 +131,15 @@ pub(crate) fn questions(data: &Dataset, spec: &Spec, doubts: &[Doubt], measures:
         return vec![Question {
             id: "sheet".into(),
             text: lang.pick("Which sheet do you want to see?", "أي ورقة تريد عرضها؟").into(),
-            why: lang.pick("Several sheets hold about the same amount of data.", "عدة أوراق تحتوي على كمية متقاربة من البيانات.").into(),
+            why: match &sheets[0].1.origin {
+                Origin::Together { .. } => lang.pick("Some sheets have the same columns, so they can be read as one.", "بعض الأوراق لها الأعمدة نفسها، فيمكن قراءتها معًا."),
+                Origin::Linked { .. } => lang.pick("Some sheets share an ID, so one can fill in names from another.", "بعض الأوراق تشترك في رقم تعريف، فيمكن لورقة أن تأخذ الأسماء من أخرى."),
+                _ if sheets.iter().any(|s| s.1.origin == Origin::Part) => lang.pick("One sheet holds more than one table.", "إحدى الأوراق تحتوي على أكثر من جدول."),
+                _ => lang.pick("Several sheets hold about the same amount of data.", "عدة أوراق تحتوي على كمية متقاربة من البيانات."),
+            }
+            .into(),
             answered: false,
-            choices: sheets.iter().take(6).enumerate().map(|(at, (i, name))| choice(isolate(name), at == 0, |o| o.sheet = Some(*i))).collect(),
+            choices: sheets.iter().take(MOST_SHEETS).enumerate().map(|(at, (i, sheet))| choice(sheet_label(sheet, lang), at == 0, |o| o.sheet = Some(*i))).collect(),
         }];
     }
 
@@ -131,6 +159,23 @@ pub(crate) fn questions(data: &Dataset, spec: &Spec, doubts: &[Doubt], measures:
             why: lang.pick("Every date in the column works with the day first or the month first.", "كل تاريخ في العمود يصح قراءته باليوم أولًا أو بالشهر أولًا.").into(),
             answered: false,
             choices: vec![reading(unclear.day_first, DateOrder::DayFirst), reading(unclear.month_first, DateOrder::MonthFirst)],
+        });
+    }
+
+    if unnamed_totals > 0 {
+        out.push(Question {
+            id: "totals".into(),
+            text: match lang {
+                Lang::En if unnamed_totals == 1 => "Is 1 row a subtotal?".into(),
+                Lang::En => format!("Are {unnamed_totals} rows subtotals?"),
+                Lang::Ar => format!("هل هذه مجاميع فرعية؟ عدد الصفوف: {}", ltr(unnamed_totals)),
+            },
+            why: lang.pick("Nothing calls them totals, but each equals the sum of the rows above it.", "لا يوجد ما يسمّيها مجاميع، لكن كلًا منها يساوي مجموع الصفوف التي فوقه.").into(),
+            answered: false,
+            choices: vec![
+                choice(lang.pick("Yes, leave them out", "نعم، استبعدها"), true, |_| {}),
+                choice(lang.pick("No, count them", "لا، احتسبها"), false, |o| o.keep_totals = true),
+            ],
         });
     }
 

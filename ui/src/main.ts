@@ -562,6 +562,7 @@ function merge(set: Options) {
   Object.assign(options.kinds, set.kinds);
   Object.assign(options.aggs, set.aggs);
   Object.assign(options.dateOrders, set.dateOrders);
+  options.keepTotals ||= set.keepTotals;
   options.main = set.main ?? options.main;
   options.by = set.by ?? options.by;
 }

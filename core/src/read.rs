@@ -2,6 +2,7 @@
 
 use crate::lang::{ltr, Lang};
 use crate::parse;
+use crate::shape::{self, Origin};
 use calamine::{Data, DataRef, Ods, Reader, SheetType, SheetVisible, Xls, XlsError, Xlsb, Xlsx, XlsxError};
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -51,6 +52,8 @@ pub struct Sheet {
     /// Indexed by sheet row, then column. Rows are only as long as their last filled cell.
     pub rows: Vec<Vec<Cell>>,
     pub merges: Vec<Merge>,
+    /// Whether the file has this sheet or sheet-dash made it out of others.
+    pub origin: Origin,
 }
 
 impl Sheet {
@@ -192,7 +195,7 @@ pub fn open(path: &Path) -> Result<Book, Error> {
     if sheets.iter().all(|s| s.rows.iter().all(|r| r.iter().all(Cell::is_empty))) {
         return Err(Error::Empty);
     }
-    Ok(Book { name, sheets })
+    Ok(Book { name, sheets: shape::expand(sheets) })
 }
 
 fn parse_bytes(bytes: Vec<u8>, extension: &str) -> Result<Vec<Sheet>, Error> {
