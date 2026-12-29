@@ -4,11 +4,11 @@ use crate::dates::{self, step_word};
 use crate::fmt::{already_says, isolate, number, value};
 use crate::lang::{count_ar, ltr, Lang, ROW};
 use crate::model::*;
-use crate::query::{by_code, by_period, measure, span, Acc, Mask};
+use crate::query::{by_code, by_period, measure, span, total, Acc, Mask, Numbers};
 
 /// What the sentences are about: the main measure, or the rows themselves.
 struct Subject<'a> {
-    y: Option<&'a [f64]>,
+    y: Option<Numbers<'a>>,
     agg: Agg,
     unit: Unit,
     name: String,
@@ -178,8 +178,7 @@ fn by_group(data: &Dataset, spec: &Spec, mask: &Mask, s: &Subject) -> (Option<St
     let top_name = isolate(&words[top]);
     let name = isolate(&column.name);
     if average {
-        let mut all = Acc::default();
-        totals.iter().for_each(|&t| all.merge(t));
+        let all = total(s.y, mask.rows(0));
         let text = s.of(&all).map(|overall| match s.lang {
             Lang::En => format!("{top_name} has the highest {} by {name}: {}, against {} overall.", s.averaged(), s.show(best), s.show(overall)),
             Lang::Ar => format!("أعلى {} حسب {name} هو {top_name}: {}، مقابل {} في المجمل.", s.averaged(), s.show(best), s.show(overall)),
@@ -187,7 +186,9 @@ fn by_group(data: &Dataset, spec: &Spec, mask: &Mask, s: &Subject) -> (Option<St
         return (text, None);
     }
     // A share of a total that has negative parts would mislead.
-    let whole: f64 = totals.iter().filter_map(|t| s.of(t)).sum();
+    // Groups can share a customer, so a shared number is totalled again rather than group by group.
+    let shared = s.y.is_some_and(|y| !y.owner.is_empty());
+    let whole: f64 = if shared { s.of(&total(s.y, mask.rows(0))).unwrap_or(0.0) } else { totals.iter().filter_map(|t| s.of(t)).sum() };
     if totals.iter().filter_map(|t| s.of(t)).any(|v| v < 0.0) || whole <= 0.0 {
         return (None, None);
     }
@@ -201,7 +202,7 @@ fn by_group(data: &Dataset, spec: &Spec, mask: &Mask, s: &Subject) -> (Option<St
             (Lang::Ar, false) => format!("يتصدّر {top_name} في {name} بنسبة {share} من إجمالي {}: {best}.", s.name),
         }
     });
-    let three = (groups.len() > 4).then(|| {
+    let three = (groups.len() > 4 && !shared).then(|| {
         let sum: f64 = groups.iter().take(3).map(|g| g.1).sum();
         let share = percent(sum / whole, s.lang);
         match s.lang {
@@ -224,7 +225,8 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
 
 /// Rows far outside the usual range (three times the middle half).
 fn outliers(mask: &Mask, s: &Subject) -> Option<String> {
-    let y = s.y?;
+    // A shared number would show up once for each of its rows.
+    let y = s.y.filter(|y| y.owner.is_empty())?.nums;
     let mut v: Vec<f64> = mask.rows(0).map(|r| y[r]).filter(|v| v.is_finite()).collect();
     if v.len() < 12 {
         return None;
@@ -278,7 +280,7 @@ pub(crate) fn correlation(pairs: impl Iterator<Item = (f64, f64)>) -> Option<(f6
 fn related(data: &Dataset, spec: &Spec, mask: &Mask) -> Option<String> {
     let chart = spec.charts.iter().find(|c| c.kind == ChartKind::Scatter)?;
     let (a, b) = (chart.x?, chart.y?);
-    let (xs, ys) = (measure(data, Some(a))?, measure(data, Some(b))?);
+    let (xs, ys) = (measure(data, Some(a))?.nums, measure(data, Some(b))?.nums);
     let (r, n) = correlation(mask.rows(0).map(|i| (xs[i], ys[i])))?;
     if n < 10 || r.abs() < 0.5 {
         return None;
@@ -300,8 +302,7 @@ fn compared(data: &Dataset, spec: &Spec, mask: &Mask) -> Option<String> {
         .cols
         .iter()
         .filter_map(|&i| {
-            let mut acc = Acc::default();
-            mask.rows(0).for_each(|r| acc.add(Some(data.columns[i].nums()), r));
+            let acc = total(Some(Numbers::of(&data.columns[i])), mask.rows(0));
             (acc.n > 0).then(|| acc.value(false, chart.agg)).flatten().map(|v| (i, v))
         })
         .collect();
@@ -346,8 +347,9 @@ pub(crate) fn insights(data: &Dataset, spec: &Spec, mask: &Mask) -> Vec<String> 
 
     // Plain facts fill the list when the data has little to say.
     if out.len() < 3 {
-        if let Some(y) = s.y {
-            let values: Vec<f64> = mask.rows(0).map(|r| y[r]).filter(|v| v.is_finite()).collect();
+        // "Per row" means nothing for a number that several rows share.
+        if let Some(y) = s.y.filter(|y| y.owner.is_empty()) {
+            let values: Vec<f64> = mask.rows(0).map(|r| y.nums[r]).filter(|v| v.is_finite()).collect();
             if !values.is_empty() {
                 let mean = values.iter().sum::<f64>() / values.len() as f64;
                 let (what, mean, rows) = (s.averaged(), s.show(mean), rows_text(values.len(), lang));

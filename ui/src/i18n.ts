@@ -66,6 +66,8 @@ const WORDS = {
   sheet: ['Sheet', 'الورقة'],
   headerRow: ['Header row (0 for none)', 'صف العناوين (0 إن لم يوجد)'],
   totalsAgain: ['Set total rows aside again', 'استبعد صفوف الإجماليات مجددًا'],
+  doMultiply: ['Multiply them', 'اضربهما'],
+  dontMultiply: ['Don’t multiply them', 'لا تضربهما'],
   notTotals: ['These weren’t totals, count them', 'هذه ليست إجماليات، احسبها'],
   typeOf: ['Type of {0}', 'نوع {0}'],
   sumOrAverage: ['Sum or average {0}', 'جمع أم متوسط {0}'],

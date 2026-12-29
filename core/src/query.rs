@@ -6,6 +6,7 @@ use crate::fmt::{already_says, isolate};
 use crate::insights::insights;
 use crate::lang::{ltr, Lang};
 use crate::model::*;
+use std::collections::HashSet;
 
 /// Most bars a category chart draws before the rest become "Other".
 const TOP: usize = 10;
@@ -89,7 +90,7 @@ pub(crate) struct Acc {
 }
 
 impl Acc {
-    pub(crate) fn add(&mut self, y: Option<&[f64]>, row: usize) {
+    fn add(&mut self, y: Option<&[f64]>, row: usize) {
         self.rows += 1;
         if let Some(v) = y.and_then(|y| y.get(row)) {
             if v.is_finite() {
@@ -97,12 +98,6 @@ impl Acc {
                 self.n += 1;
             }
         }
-    }
-
-    pub(crate) fn merge(&mut self, o: Acc) {
-        self.sum += o.sum;
-        self.n += o.n;
-        self.rows += o.rows;
     }
 
     /// The count, sum or average. An average of nothing is nothing.
@@ -117,8 +112,45 @@ impl Acc {
     }
 }
 
-pub(crate) fn measure<'a>(data: &'a Dataset, col: Option<usize>) -> Option<&'a [f64]> {
-    col.and_then(|c| data.columns.get(c)).map(|c| c.nums())
+/// The numbers being added up, and what each belongs to when several rows share one.
+#[derive(Clone, Copy)]
+pub(crate) struct Numbers<'a> {
+    pub nums: &'a [f64],
+    pub owner: &'a [u32],
+}
+
+impl<'a> Numbers<'a> {
+    pub(crate) fn of(column: &'a Column) -> Numbers<'a> {
+        Numbers { nums: column.nums(), owner: &column.owner }
+    }
+}
+
+/// Adds rows to running totals, counting a shared number once in each group.
+pub(crate) struct Tally<'a> {
+    y: Option<Numbers<'a>>,
+    seen: HashSet<(usize, u32)>,
+}
+
+impl<'a> Tally<'a> {
+    pub(crate) fn new(y: Option<Numbers<'a>>) -> Tally<'a> {
+        Tally { y, seen: HashSet::new() }
+    }
+
+    pub(crate) fn add(&mut self, acc: &mut Acc, group: usize, row: usize) {
+        let again = self.y.is_some_and(|y| y.owner.get(row).is_some_and(|&o| o != NO_OWNER && y.nums[row].is_finite() && !self.seen.insert((group, o))));
+        acc.add(self.y.filter(|_| !again).map(|y| y.nums), row);
+    }
+}
+
+/// One total over these rows.
+pub(crate) fn total(y: Option<Numbers>, rows: impl Iterator<Item = usize>) -> Acc {
+    let (mut acc, mut tally) = (Acc::default(), Tally::new(y));
+    rows.for_each(|r| tally.add(&mut acc, 0, r));
+    acc
+}
+
+pub(crate) fn measure(data: &Dataset, col: Option<usize>) -> Option<Numbers<'_>> {
+    col.and_then(|c| data.columns.get(c)).map(Numbers::of)
 }
 
 /// First and last day present in a date column.
@@ -127,28 +159,32 @@ pub(crate) fn span(days: impl Iterator<Item = i32>) -> Option<(i32, i32)> {
 }
 
 /// Totals per period from `first` to `last`, for the rows that pass.
-pub(crate) fn by_period(days: &[i32], step: Step, first: i32, last: i32, y: Option<&[f64]>, rows: impl Iterator<Item = usize>) -> Vec<Acc> {
+pub(crate) fn by_period(days: &[i32], step: Step, first: i32, last: i32, y: Option<Numbers>, rows: impl Iterator<Item = usize>) -> Vec<Acc> {
     let base = dates::period(first, step);
     let count = (dates::period(last, step) - base + 1).clamp(0, 5000) as usize;
     let mut out = vec![Acc::default(); count];
+    let mut tally = Tally::new(y);
     for row in rows {
         let day = days[row];
         if day == NO_DATE || day < first || day > last {
             continue;
         }
-        if let Some(a) = out.get_mut((dates::period(day, step) - base) as usize) {
-            a.add(y, row);
+        let at = (dates::period(day, step) - base) as usize;
+        if let Some(a) = out.get_mut(at) {
+            tally.add(a, at, row);
         }
     }
     out
 }
 
 /// Totals per category code, for the rows that pass.
-pub(crate) fn by_code(words: usize, codes: &[u32], y: Option<&[f64]>, rows: impl Iterator<Item = usize>) -> Vec<Acc> {
+pub(crate) fn by_code(words: usize, codes: &[u32], y: Option<Numbers>, rows: impl Iterator<Item = usize>) -> Vec<Acc> {
     let mut out = vec![Acc::default(); words];
+    let mut tally = Tally::new(y);
     for row in rows {
-        if let Some(a) = out.get_mut(codes[row] as usize) {
-            a.add(y, row);
+        let at = codes[row] as usize;
+        if let Some(a) = out.get_mut(at) {
+            tally.add(a, at, row);
         }
     }
     out
@@ -260,10 +296,7 @@ fn kpi(data: &Dataset, spec: &Spec, mask: &Mask, k: &Kpi) -> Option<KpiView> {
         }
     };
     let y = measure(data, col);
-    let mut all = Acc::default();
-    for row in mask.rows(0) {
-        all.add(y, row);
-    }
+    let all = total(y, mask.rows(0));
     let mut spark = Vec::new();
     if let (Some(date), Some(step)) = (spec.date, spec.step) {
         let days = data.columns[date].dates();
@@ -379,8 +412,9 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
                 view.items.push(Item { label: shown(&words[i], lang), codes: vec![i as u32], selected: is_picked(i), color: ranks[i], ..Item::default() });
             }
             if !rest.is_empty() {
-                let mut other = Acc::default();
-                rest.iter().for_each(|&i| other.merge(totals[i]));
+                let mut inside = vec![false; words.len()];
+                rest.iter().for_each(|&i| inside[i] = true);
+                let other = total(y, mask.rows(mask.of(&[Some(x)])).filter(|&r| inside[codes[r] as usize]));
                 values.push(other.value(counting, c.agg));
                 view.items.push(Item {
                     label: format!("{} ({})", lang.pick("Other", "أخرى"), rest.len()),
@@ -402,9 +436,11 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
             let Some(x) = c.x else { return dress(data, c, view) };
             let days = data.columns[x].dates();
             let mut totals = [Acc::default(); 7];
+            let mut tally = Tally::new(y);
             for row in mask.rows(0) {
                 if days[row] != NO_DATE {
-                    totals[dates::weekday(days[row])].add(y, row);
+                    let day = dates::weekday(days[row]);
+                    tally.add(&mut totals[day], day, row);
                 }
             }
             // Arabic sheets start the week on Saturday.
@@ -414,11 +450,12 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
             view.series.push(series(order.iter().map(|&d| totals[d].value(counting, c.agg)).collect(), &view.y_name));
         }
         ChartKind::Histogram => {
-            let Some(values) = y else { return dress(data, c, view) };
+            let Some(Numbers { nums: values, owner }) = y else { return dress(data, c, view) };
+            let mut seen = HashSet::new();
             let Some(bins) = Bins::of(values) else { return dress(data, c, view) };
             let mut counts = vec![0usize; bins.count];
             for row in mask.rows(0) {
-                if values[row].is_finite() {
+                if values[row].is_finite() && owner.get(row).is_none_or(|&o| o == NO_OWNER || seen.insert(o)) {
                     counts[bins.index(values[row])] += 1;
                 }
             }
@@ -432,11 +469,11 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
             view.x_name = view.y_name.clone();
             view.x_unit = unit;
             view.unit = Unit::default();
-            view.y_name = lang.pick("Rows", "الصفوف").into();
+            view.y_name = if owner.is_empty() { lang.pick("Rows", "الصفوف") } else { lang.pick("Count", "العدد") }.into();
             view.series.push(series(counts.into_iter().map(|n| Some(n as f64)).collect(), &view.y_name));
         }
         ChartKind::Scatter => {
-            let (Some(x), Some(xs), Some(ys)) = (c.x, measure(data, c.x), y) else { return dress(data, c, view) };
+            let (Some(x), Some(xs), Some(ys)) = (c.x, measure(data, c.x).map(|x| x.nums), y.map(|y| y.nums)) else { return dress(data, c, view) };
             view.x_unit = data.columns[x].unit();
             let both: Vec<usize> = mask.rows(0).filter(|&r| xs[r].is_finite() && ys[r].is_finite()).collect();
             let stride = both.len().div_ceil(POINTS).max(1);
@@ -453,10 +490,7 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
             let mut values = Vec::new();
             for &i in &c.cols {
                 let Some(column) = data.columns.get(i) else { continue };
-                let mut acc = Acc::default();
-                for row in mask.rows(0) {
-                    acc.add(Some(column.nums()), row);
-                }
+                let acc = total(Some(Numbers::of(column)), mask.rows(0));
                 values.push(acc.value(false, c.agg));
                 view.items.push(Item { label: column.name.clone(), ..Item::default() });
                 view.unit = column.unit();

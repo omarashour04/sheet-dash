@@ -102,6 +102,7 @@ mod tests {
             kind,
             agg: Agg::Sum,
             currency: String::new(),
+            owner: Vec::new(),
             data: Values::Cat { words: vec![word.into()], codes: vec![0] },
         };
         let data = Dataset {

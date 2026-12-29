@@ -397,3 +397,63 @@ fn a_header_with_nothing_under_it_is_named() {
     let a = analyze(&csv("hollow", "Item,Qty,Total\na,1,\nb,2,\nc,4,\n"), &Options::default()).unwrap();
     assert!(a.assumptions.iter().any(|x| x.id == "empty" && x.text.contains("Total")));
 }
+
+/// A workbook with these sheets. Rows are lines, cells are separated by commas.
+fn workbook(name: &str, sheets: &[(&str, String)]) -> Book {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    for (title, text) in sheets {
+        let sheet = book.add_worksheet().set_name(*title).unwrap();
+        for (r, line) in text.lines().enumerate() {
+            for (c, cell) in line.split(',').enumerate().filter(|(_, c)| !c.is_empty()) {
+                match cell.parse::<f64>() {
+                    Ok(v) => sheet.write_number(r as u32, c as u16, v).unwrap(),
+                    Err(_) => sheet.write_string(r as u32, c as u16, cell).unwrap(),
+                };
+            }
+        }
+    }
+    let path = std::env::temp_dir().join(format!("sheetdash-{name}-{}.xlsx", std::process::id()));
+    book.save(&path).unwrap();
+    let read = open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    read
+}
+
+#[test]
+fn a_customers_own_number_counts_once_whatever_the_filter() {
+    let orders = rows("Customer ID,Branch,Amount", |i| format!("C{},{},{}", i % 4, ["Cairo", "Giza", "Luxor"][i % 3], 10 + i));
+    let customers = "Customer ID,Tier,Credit limit\nC0,Gold,1000\nC1,Gold,200\nC2,Silver,30\nC3,Silver,4\nC9,Silver,50000\n";
+    let book = workbook("owned", &[("Orders", orders), ("Customers", customers.into())]);
+    let options = Options { main: Some("Credit limit".into()), aggs: [("Credit limit".to_string(), Agg::Sum)].into(), ..Options::default() };
+    let a = analyze(&book, &options).unwrap();
+    assert_eq!(a.table.sheet, "Orders + Customers");
+    let shown = |filters: &Filters| query(&a.dataset, &a.spec, filters).kpis[0].value;
+    // Every customer who ordered, and nobody who didn't.
+    assert_eq!(shown(&Filters::default()), Some(1234.0));
+    let (tier, column) = column(&a, "Tier");
+    let gold = column.cats().0.iter().position(|w| w == "Gold").unwrap() as u32;
+    assert_eq!(shown(&Filters { dates: None, cats: vec![CatFilter { col: tier, codes: vec![gold] }] }), Some(1200.0));
+    // The exported page calculates from this same data, so it must carry whose number it is.
+    let (kept, _) = sheetdash_core::export::used_only(&a.dataset, &a.spec);
+    assert!(kept.columns.iter().any(|c| c.name == "Credit limit" && c.owner.len() == kept.rows));
+}
+
+#[test]
+fn quantity_and_price_are_only_multiplied_when_asked() {
+    let text = rows("Item,Quantity,Unit price", |i| format!("I{},{},{}", i % 5, i % 7 + 1, i % 3 + 10));
+    let worth: f64 = (0..text.lines().count() - 1).map(|i| ((i % 7 + 1) * (i % 3 + 10)) as f64).sum();
+    let book = csv("worth", &text);
+    let first = analyze(&book, &Options::default()).unwrap();
+    assert_eq!(ids(&first), ["multiply"]);
+    assert!(first.questions[0].choices[0].guess && first.questions[0].choices[0].set.multiply == Some(false));
+    assert!(!first.columns.iter().any(|c| c.name.contains('×')));
+
+    let yes = analyze(&book, &first.questions[0].choices[1].set).unwrap();
+    assert!(close(total(column(&yes, "Quantity × Unit price").1), worth));
+    assert_eq!(yes.spec.measure, Some(column(&yes, "Quantity × Unit price").0));
+    assert!(!ids(&yes).contains(&"multiply"));
+
+    // A sheet that already says what each row is worth has nothing to work out.
+    let full = rows("Item,Quantity,Unit price,Amount", |i| format!("I{},{},{},{}", i % 5, i % 7 + 1, 10, 20 + i));
+    assert!(!ids(&analyze(&csv("full", &full), &Options::default()).unwrap()).contains(&"multiply"));
+}

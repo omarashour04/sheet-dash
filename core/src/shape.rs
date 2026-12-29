@@ -5,6 +5,7 @@
 use crate::ask::is_month;
 use crate::lang::mostly_arabic;
 use crate::parse;
+use crate::link::{self, Link};
 use crate::profile::{fold_arabic, Name};
 use crate::read::{Cell, Sheet};
 use crate::table::{self, filled, is_label, text_of, Table};
@@ -21,25 +22,20 @@ pub enum Origin {
     Part,
     /// Sheets with the same columns, one after the other.
     Together { members: Vec<String>, left_out: Vec<String>, totals: usize },
-    /// A sheet with words looked up in others.
-    Linked { base: String, links: Vec<Link>, inner: Box<Origin> },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Link {
-    pub sheet: String,
-    pub key: String,
-    pub brought: Vec<String>,
-    /// Rows whose key was found, out of `rows`.
-    pub matched: usize,
-    pub rows: usize,
-    /// Numbers stay behind: repeated on every matching row, they would be counted many times.
-    pub numbers_left: bool,
+    /// The whole of a sheet that was taken apart, in case it is one table after all.
+    Whole { parts: Vec<String> },
+    /// A sheet with columns looked up in others. Not `sure` when many of its rows found nothing.
+    Linked { base: String, links: Vec<Link>, inner: Box<Origin>, sure: bool },
 }
 
 impl Origin {
     pub(crate) fn made(&self) -> bool {
-        matches!(self, Origin::Together { .. } | Origin::Linked { .. })
+        matches!(self, Origin::Together { .. } | Origin::Linked { .. } | Origin::Whole { .. })
+    }
+
+    /// Offered, but never shown before the user picks it.
+    pub(crate) fn unsure(&self) -> bool {
+        matches!(self, Origin::Whole { .. } | Origin::Linked { sure: false, .. })
     }
 
     /// The file's sheets this one is made of.
@@ -47,7 +43,8 @@ impl Origin {
         match self {
             Origin::File | Origin::Part => Vec::new(),
             Origin::Together { members, left_out, .. } => members.iter().chain(left_out).map(String::as_str).collect(),
-            Origin::Linked { base, links, inner } => {
+            Origin::Whole { parts } => parts.iter().map(String::as_str).collect(),
+            Origin::Linked { base, links, inner, .. } => {
                 let mut all = inner.members();
                 all.push(base);
                 all.extend(links.iter().map(|l| l.sheet.as_str()));
@@ -57,7 +54,7 @@ impl Origin {
     }
 }
 
-fn normal(name: &str) -> String {
+pub(crate) fn normal(name: &str) -> String {
     let words: String = fold_arabic(&name.to_lowercase()).chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     words.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -66,21 +63,28 @@ pub(crate) fn expand(sheets: Vec<Sheet>) -> Vec<Sheet> {
     let mut taken = HashSet::new();
     let mut out: Vec<Sheet> = Vec::new();
     for sheet in sheets {
-        let parts = split(&sheet);
+        let (parts, touching) = split(&sheet);
         if parts.is_empty() {
             taken.insert(sheet.name.clone());
             out.push(sheet);
         } else {
+            let mut names = Vec::new();
             for mut part in parts {
                 part.name = free(&mut taken, part.name);
+                names.push(part.name.clone());
                 out.push(part);
+            }
+            // Nothing but the look of the cells says where touching tables end, so both are offered.
+            if touching {
+                let name = free(&mut taken, sheet.name.clone());
+                out.push(Sheet { name, origin: Origin::Whole { parts: names }, ..sheet });
             }
         }
     }
     if out.len() < 2 {
         return out;
     }
-    let mut found: Vec<Found> = out.iter().enumerate().filter_map(|(i, s)| Found::new(i, s)).collect();
+    let mut found: Vec<Found> = out.iter().enumerate().filter(|(_, s)| !s.origin.made()).filter_map(|(i, s)| Found::new(i, s)).collect();
     let mut made = together(&out, &mut found);
     for sheet in &mut made {
         sheet.name = free(&mut taken, std::mem::take(&mut sheet.name));
@@ -88,9 +92,18 @@ pub(crate) fn expand(sheets: Vec<Sheet>) -> Vec<Sheet> {
     let first_made = out.len();
     out.extend(made);
     found.extend((first_made..out.len()).filter_map(|i| Found::new(i, &out[i])));
-    let mut linked = link(&out, &found);
+    let (mut linked, clashes) = link::link(&out, &found);
+    for (i, clash) in clashes {
+        out[i].clashes.push(clash);
+    }
     for sheet in &mut linked {
         sheet.name = free(&mut taken, std::mem::take(&mut sheet.name));
+    }
+    // What could not be linked still matters where the rest was.
+    for sheet in &mut linked {
+        if let Origin::Linked { base, .. } = &sheet.origin {
+            sheet.clashes = out.iter().find(|s| s.name == *base).map(|s| s.clashes.clone()).unwrap_or_default();
+        }
     }
     out.extend(linked);
     out
@@ -109,7 +122,7 @@ fn free(taken: &mut HashSet<String>, name: String) -> String {
 // ---------- several tables on one sheet ----------
 
 /// Whether most of a column is the same sort of value, numbers or dates.
-fn is_measured<'a>(cells: impl Iterator<Item = &'a Cell>) -> bool {
+pub(crate) fn is_measured<'a>(cells: impl Iterator<Item = &'a Cell>) -> bool {
     let (mut n, mut numbers, mut dates) = (0, 0, 0);
     for cell in cells.filter(|c| !c.is_empty()).take(50) {
         n += 1;
@@ -133,7 +146,8 @@ fn heading(sheet: &Sheet, rows: &[usize], cols: std::ops::Range<usize>) -> Optio
     good.then_some(rows[at])
 }
 
-fn split(sheet: &Sheet) -> Vec<Sheet> {
+/// The tables of a sheet when there are several, and whether any had no gap before the next.
+fn split(sheet: &Sheet) -> (Vec<Sheet>, bool) {
     let width = sheet.rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut blocks: Vec<Vec<usize>> = Vec::new();
     let mut open = false;
@@ -150,7 +164,18 @@ fn split(sheet: &Sheet) -> Vec<Sheet> {
     // A block with a new header starts a table. Anything else continues the one before it.
     let names = |r: usize| -> Vec<String> { sheet.rows[r].iter().map(|c| normal(&text_of(c))).filter(|s| !s.is_empty()).collect() };
     let mut tables: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
+    let mut touching = false;
+    let mut pieces = Vec::new();
     for block in blocks {
+        let cuts = cuts_below(sheet, &block, width);
+        touching |= !cuts.is_empty();
+        let mut from = 0;
+        for at in cuts.into_iter().chain([block.len()]) {
+            pieces.push(block[from..at].to_vec());
+            from = at;
+        }
+    }
+    for block in pieces {
         let head = heading(sheet, &block, 0..width);
         match tables.last_mut() {
             Some((before, rows)) => match (*before, head) {
@@ -168,13 +193,104 @@ fn split(sheet: &Sheet) -> Vec<Sheet> {
     let stacked = tables.len() > 1;
     let mut parts = Vec::new();
     for (head, rows) in &tables {
-        let sides = head.map(|h| side_by_side(sheet, rows, h, width)).unwrap_or_default();
+        let mut sides = head.map(|h| side_by_side(sheet, rows, h, width)).unwrap_or_default();
+        if let Some(h) = *head {
+            let body: Vec<usize> = rows.iter().copied().filter(|&r| r >= h).collect();
+            let whole = if sides.is_empty() { vec![0..width] } else { sides.clone() };
+            let cut: Vec<_> = whole.iter().flat_map(|s| cuts_beside(sheet, &body, s.clone())).collect();
+            if cut.len() > whole.len() {
+                touching = true;
+                sides = cut;
+            }
+        }
         if sides.is_empty() && stacked {
             parts.push(part(sheet, rows, *head, 0..width));
         }
         parts.extend(sides.into_iter().map(|cols| part(sheet, rows, *head, cols)));
     }
-    parts
+    (parts, touching)
+}
+
+/// Where a new table starts right under the last one: a row of words across columns of numbers,
+/// with different numbers or a familiar header under it.
+fn cuts_below(sheet: &Sheet, block: &[usize], width: usize) -> Vec<usize> {
+    // Only the first rows are looked at, as the ones further down may be another table's.
+    let Some(mut head) = block.iter().position(|&r| filled(sheet, r) >= 2).filter(|&at| heading(sheet, &block[..block.len().min(at + 4)], 0..width).is_some()) else { return Vec::new() };
+    let measured = |rows: &[usize]| -> Vec<bool> { (0..width).map(|c| is_measured(rows.iter().map(|&r| sheet.cell(r, c)))).collect() };
+    let words = |r: usize| -> Vec<String> { (0..width).map(|c| normal(&text_of(sheet.cell(r, c)))).collect() };
+    // A quick test that rules out almost every row, before the columns above are looked at properly.
+    let values = |head: usize| -> Vec<bool> { (0..width).map(|c| block[head + 1..].iter().take(3).any(|&r| !sheet.cell(r, c).is_empty() && !is_label(sheet.cell(r, c)))).collect() };
+    let mut maybe = values(head);
+    let (mut cuts, mut tried) = (Vec::new(), 0);
+    let mut i = head + 4;
+    while i + 3 < block.len() && tried < 20 {
+        let r = block[i];
+        let cell = |c: usize| sheet.cell(r, c);
+        // The first number met settles it, so `all` goes first.
+        let over = (0..width).all(|c| !maybe[c] || cell(c).is_empty() || is_label(cell(c))) && (0..width).any(|c| maybe[c] && !cell(c).is_empty());
+        if !over || !(0..width).all(|c| cell(c).is_empty() || matches!(cell(c), Cell::Text(_)) && is_label(cell(c))) || filled(sheet, r) < 2 {
+            i += 1;
+            continue;
+        }
+        tried += 1;
+        let (body, new) = (&block[i + 1..], words(r));
+        // The next table may be short, with another under it.
+        let near = &body[..body.len().min(3)];
+        let (above, below) = (measured(&block[head + 1..i]), measured(near));
+        let over = (0..width).any(|c| above[c] && !cell(c).is_empty());
+        let covers = (0..width).all(|c| !cell(c).is_empty() || near.iter().all(|&b| sheet.cell(b, c).is_empty()));
+        let once = (0..width).filter(|&c| !new[c].is_empty()).all(|c| block[head..].iter().filter(|&&b| b != r).all(|&b| !matches!(sheet.cell(b, c), Cell::Text(_)) || normal(&text_of(sheet.cell(b, c))) != new[c]));
+        let changed = (0..width).any(|c| above[c] != below[c]);
+        let familiar = (0..width).any(|c| Name::new(&text_of(cell(c))).is_familiar());
+        if over && below.contains(&true) && covers && once && (changed || familiar) {
+            // A title right above goes with the new table.
+            let title = filled(sheet, block[i - 1]) == 1 && sheet.rows[block[i - 1]].iter().any(|c| matches!(c, Cell::Text(_)) && is_label(c));
+            cuts.push(i - title as usize);
+            head = i;
+            maybe = values(head);
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    cuts
+}
+
+/// Takes apart tables that stand next to each other with no empty column between them.
+fn cuts_beside(sheet: &Sheet, body: &[usize], cols: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+    let head = body[0];
+    let used: Vec<usize> = cols.clone().filter(|&c| body.iter().any(|&r| !sheet.cell(r, c).is_empty())).collect();
+    let (Some(&first), Some(&last)) = (used.first(), used.last()) else { return vec![cols] };
+    if used.len() < 4 || last + 1 - first != used.len() {
+        return vec![cols];
+    }
+    let name = |c: usize| normal(&text_of(sheet.cell(head, c)));
+    let end = |c: usize| body.iter().rposition(|&r| !sheet.cell(r, c).is_empty()).unwrap_or(0);
+    let ends: Vec<usize> = used.iter().map(|&c| end(c)).collect();
+    // A table's first column has no gaps and holds names or dates.
+    let leads = |c: usize| {
+        let cells = || body[1..=end(c).max(1)].iter().map(|&r| sheet.cell(r, c));
+        cells().all(|x| !x.is_empty()) && (cells().all(|x| matches!(x, Cell::Date(_))) || cells().all(|x| matches!(x, Cell::Text(s) if parse::number(s, parse::Decimal::Dot).is_none())))
+    };
+    let stands = |s: std::ops::Range<usize>| heading(sheet, body, s) == Some(head);
+    let again = |k: usize| !name(used[0]).is_empty() && name(used[k]) == name(used[0]) && name(used[k + 1]) == name(used[1]);
+    let apart = |k: usize| {
+        let (left, right) = (ends[..k].iter().max().copied().unwrap_or(0), ends[k..].iter().max().copied().unwrap_or(0));
+        let gap = left.abs_diff(right);
+        if ends[0] != left || ends[k] != right || gap < 3 || gap * 5 < left.max(right) {
+            return false;
+        }
+        // "Checked by" filled in only so far down is still part of its rows, but its names repeat.
+        let lead: Vec<String> = body[1..=right].iter().map(|&r| text_of(sheet.cell(r, used[k])).to_lowercase()).collect();
+        let distinct = lead.iter().collect::<HashSet<_>>().len() == lead.len();
+        let cut = if left < right { ends.iter().position(|&e| e > left) } else { ends.iter().rposition(|&e| e > right).map(|p| p + 1) };
+        cut == Some(k) && (left < right || distinct)
+    };
+    let cut = (2..used.len() - 1).find(|&k| (again(k) || apart(k)) && leads(used[0]) && leads(used[k]) && stands(cols.start..used[k]) && stands(used[k]..cols.end));
+    match cut {
+        Some(k) => cuts_beside(sheet, body, cols.start..used[k]).into_iter().chain(cuts_beside(sheet, body, used[k]..cols.end)).collect(),
+        None => vec![cols],
+    }
 }
 
 /// The column ranges of tables that sit next to each other, or none when it is one table.
@@ -222,18 +338,19 @@ fn part(sheet: &Sheet, rows: &[usize], head: Option<usize>, cols: std::ops::Rang
         cols.clone().map(|c| text_of(sheet.cell(r, c))).filter(|s| !s.is_empty()).take(3).collect::<Vec<_>>().join(", ")
     });
     let merges = sheet.merges.iter().filter(|m| m.top >= first && m.bottom <= last && cols.contains(&m.left) && cols.contains(&m.right)).copied().collect();
-    Sheet { name: format!("{}: {label}", sheet.name), rows: out, merges, origin: Origin::Part }
+    Sheet { name: format!("{}: {label}", sheet.name), rows: out, merges, origin: Origin::Part, ..Sheet::default() }
 }
 
 // ---------- sheets with the same columns ----------
 
 /// A sheet whose table has a header, ready to compare with others.
-struct Found {
-    index: usize,
-    table: Table,
-    names: Vec<String>,
+pub(crate) struct Found {
+    pub index: usize,
+    pub table: Table,
+    /// The headers, evened out for comparing.
+    pub names: Vec<String>,
     /// Already inside a combined sheet, or left out of one.
-    spent: bool,
+    pub spent: bool,
 }
 
 impl Found {
@@ -243,7 +360,7 @@ impl Found {
         (table.header.is_some() && !table.rows.is_empty() && table.cols.len() >= 2).then_some(Found { index, table, names, spent: false })
     }
 
-    fn column<'a>(&'a self, sheet: &'a Sheet, i: usize) -> impl Iterator<Item = &'a Cell> + 'a {
+    pub(crate) fn column<'a>(&'a self, sheet: &'a Sheet, i: usize) -> impl Iterator<Item = &'a Cell> + 'a {
         self.table.rows.iter().map(move |&r| sheet.cell(r, self.table.cols[i]))
     }
 }
@@ -350,7 +467,7 @@ fn together(sheets: &[Sheet], found: &mut [Found]) -> Vec<Sheet> {
             _ => names.join(" + "),
         };
         let origin = Origin::Together { members: names, left_out: left_out.iter().map(|&i| name(i).to_string()).collect(), totals: members.iter().map(|&i| found[i].table.totals).sum() };
-        out.push(Sheet { name: title, rows, merges: Vec::new(), origin });
+        out.push(Sheet { name: title, rows, origin, ..Sheet::default() });
         for i in group {
             found[i].spent = true;
         }
@@ -358,143 +475,12 @@ fn together(sheets: &[Sheet], found: &mut [Found]) -> Vec<Sheet> {
     out
 }
 
-// ---------- sheets linked by an ID ----------
-
-fn key_of(cell: &Cell) -> Option<String> {
-    let s = text_of(cell).to_lowercase();
-    (!s.is_empty()).then_some(s)
-}
-
-/// Headers that number the rows of any sheet, so they say nothing about another one.
-fn is_generic(name: &str) -> bool {
-    ["", "no", "id", "code", "serial", "s n", "sn", "sr", "index", "row", "line", "number", "م", "مسلسل", "رقم", "كود"].contains(&name)
-}
-
-/// "Customer ID" points at the "ID" column of a sheet called "Customers".
-fn points_at(from: &str, to: &str, sheet: &str) -> bool {
-    if from == to {
-        return true;
-    }
-    let sheet = normal(sheet);
-    let one = sheet.strip_suffix("ies").map(|s| format!("{s}y")).or_else(|| sheet.strip_suffix('s').map(str::to_string)).unwrap_or_else(|| sheet.clone());
-    ["id", "code", "no", "number"].contains(&to) && (from == format!("{one} {to}") || from == format!("{sheet} {to}"))
-}
-
-/// The columns that tie `base` to `look`, as places in each, and how many rows of `base` match.
-fn find_key(sheets: &[Sheet], base: &Found, look: &Found) -> Option<(usize, usize, usize)> {
-    let (from, to) = (&sheets[base.index], &sheets[look.index]);
-    let mut best: Option<(usize, usize, usize)> = None;
-    for (l, look_name) in look.names.iter().enumerate() {
-        for (b, base_name) in base.names.iter().enumerate() {
-            if !points_at(base_name, look_name, &to.name) {
-                continue;
-            }
-            let cells: Vec<&Cell> = look.column(to, l).filter(|c| !c.is_empty()).collect();
-            let keys: HashSet<String> = cells.iter().filter_map(|c| key_of(c)).collect();
-            // A key names one row each. Repeats would multiply the rows of the base.
-            if keys.len() < 2 || keys.len() != look.table.rows.len() || cells.iter().any(|c| matches!(c, Cell::Date(_))) {
-                continue;
-            }
-            let numeric = cells.iter().all(|c| !is_label(c));
-            let counter = (1..=keys.len()).all(|n| keys.contains(&n.to_string()));
-            if (numeric && !Name::new(base_name).is_identifier()) || (is_generic(base_name) && counter) {
-                continue;
-            }
-            let (mut filled, mut matched) = (0, 0);
-            for key in base.column(from, b).filter_map(key_of) {
-                filled += 1;
-                matched += keys.contains(&key) as usize;
-            }
-            if matched * 10 >= filled * 9 && matched * 2 >= base.table.rows.len() && best.is_none_or(|x| matched > x.2) {
-                best = Some((b, l, matched));
-            }
-        }
-    }
-    best
-}
-
-fn link(sheets: &[Sheet], found: &[Found]) -> Vec<Sheet> {
-    struct Plan {
-        base: usize,
-        numbers: usize,
-        /// The sheet looked in, the key's place in both, matches, and the places of the words to bring.
-        looks: Vec<(usize, usize, usize, usize, Vec<usize>, bool)>,
-    }
-    let mut plans: Vec<Plan> = Vec::new();
-    for (b, base) in found.iter().enumerate().filter(|(_, f)| !f.spent) {
-        let mut looks = Vec::new();
-        for (l, look) in found.iter().enumerate().filter(|(l, f)| *l != b && !f.spent && !sheets[f.index].origin.made()) {
-            let Some((from, to, matched)) = find_key(sheets, base, look) else { continue };
-            let sheet = &sheets[look.index];
-            let (mut words, mut numbers) = (Vec::new(), false);
-            for c in (0..look.names.len()).filter(|&c| c != to) {
-                let (mut labels, mut all) = (0, 0);
-                for cell in look.column(sheet, c).filter(|c| !c.is_empty()) {
-                    all += 1;
-                    labels += (is_label(cell) && matches!(cell, Cell::Text(_))) as usize;
-                }
-                if all > 0 && labels * 2 > all {
-                    words.push(c);
-                } else {
-                    numbers |= all > 0;
-                }
-            }
-            if !words.is_empty() {
-                looks.push((l, from, to, matched, words, numbers));
-            }
-        }
-        if !looks.is_empty() {
-            let sheet = &sheets[base.index];
-            let numbers = (0..base.names.len()).filter(|&c| is_measured(base.column(sheet, c)) && !Name::new(&base.names[c]).is_identifier()).count();
-            plans.push(Plan { base: b, numbers, looks });
-        }
-    }
-    plans.sort_by(|a, b| (b.looks.len(), b.numbers, found[b.base].table.rows.len()).cmp(&(a.looks.len(), a.numbers, found[a.base].table.rows.len())));
-
-    let mut used = HashSet::new();
-    let mut out = Vec::new();
-    for plan in plans {
-        // A sheet that was looked in is a list of customers or products, not something to chart.
-        if used.contains(&plan.base) || out.len() >= 3 {
-            continue;
-        }
-        used.extend(plan.looks.iter().map(|l| l.0));
-        let base = &found[plan.base];
-        let from = &sheets[base.index];
-        let mut names = base.table.names.clone();
-        let mut rows: Vec<Vec<Cell>> = base.table.rows.iter().map(|&r| base.table.cols.iter().map(|&c| from.cell(r, c).clone()).collect()).collect();
-        let mut links = Vec::new();
-        for (l, from_key, to_key, matched, words, numbers_left) in plan.looks {
-            let look = &found[l];
-            let sheet = &sheets[look.index];
-            let places: HashMap<String, usize> = look.table.rows.iter().filter_map(|&r| Some((key_of(sheet.cell(r, look.table.cols[to_key]))?, r))).collect();
-            let mut brought = Vec::new();
-            for &c in &words {
-                let plain = &look.table.names[c];
-                let vague = ["name", "title", "description", "type", "الاسم", "اسم", "النوع"].contains(&look.names[c].as_str());
-                let name = if vague || names.iter().any(|n| normal(n) == look.names[c]) { format!("{plain} ({})", sheet.name) } else { plain.clone() };
-                brought.push(name.clone());
-                names.push(name);
-            }
-            for row in &mut rows {
-                let place = key_of(&row[from_key]).and_then(|k| places.get(&k));
-                row.extend(words.iter().map(|&c| place.map_or(Cell::Empty, |&r| sheet.cell(r, look.table.cols[c]).clone())));
-            }
-            links.push(Link { sheet: sheet.name.clone(), key: base.table.names[from_key].clone(), brought, matched, rows: base.table.rows.len(), numbers_left });
-        }
-        rows.insert(0, names.into_iter().map(Cell::Text).collect());
-        let title = std::iter::once(from.name.as_str()).chain(links.iter().map(|l| l.sheet.as_str())).collect::<Vec<_>>().join(" + ");
-        out.push(Sheet { name: title, rows, merges: Vec::new(), origin: Origin::Linked { base: from.name.clone(), links, inner: Box::new(from.origin.clone()) } });
-    }
-    out
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Rows are separated by `/`, cells by `,`.
-    fn sheet(name: &str, text: &str) -> Sheet {
+    pub(crate) fn sheet(name: &str, text: &str) -> Sheet {
         let cell = |s: &str| match s.trim() {
             "" => Cell::Empty,
             s => s.parse().map_or_else(|_| Cell::Text(s.into()), |v| Cell::Num(v, crate::read::Unit::Plain)),
@@ -503,7 +489,7 @@ mod tests {
         Sheet { name: name.into(), rows, ..Sheet::default() }
     }
 
-    fn names(sheets: &[Sheet]) -> Vec<&str> {
+    pub(crate) fn names(sheets: &[Sheet]) -> Vec<&str> {
         sheets.iter().map(|s| s.name.as_str()).collect()
     }
 
@@ -531,32 +517,6 @@ mod tests {
         assert_eq!(expand(vec![sheet("Jan", A), sheet("Feb", A)]).len(), 3, "two months can be alike");
     }
 
-    const ORDERS: &str = "Order ID,Customer ID,Amount/901,7,10/902,8,20/903,7,30/904,9,45";
-
-    #[test]
-    fn an_id_brings_in_names_and_never_adds_rows() {
-        let out = expand(vec![sheet("Orders", ORDERS), sheet("Customers", "ID,Name,Limit/7,Ali,500/8,Mona,600/9,Omar,700")]);
-        assert_eq!(names(&out), ["Orders", "Customers", "Orders + Customers"]);
-        let made = &out[2];
-        assert_eq!(made.rows.len(), 5);
-        assert_eq!(made.rows[0].iter().map(text_of).collect::<Vec<_>>(), ["Order ID", "Customer ID", "Amount", "Name (Customers)"]);
-        assert_eq!(text_of(&made.rows[3][3]), "Ali");
-        let Origin::Linked { links, .. } = &made.origin else { panic!("not linked") };
-        assert!(links[0].numbers_left && links[0].matched == 4);
-    }
-
-    #[test]
-    fn sheets_that_only_seem_to_share_an_id_stay_apart() {
-        // A repeated ID, IDs that don't match, and plain row numbers.
-        for (a, b) in [
-            (ORDERS, "Customer ID,Name/7,Ali/7,Mona/8,Omar/9,Sara"),
-            (ORDERS, "Customer ID,Name/1,Ali/2,Mona/3,Omar"),
-            ("No,Branch,Amount/1,Cairo,10/2,Giza,20/3,Luxor,35", "No,Employee/1,Ali/2,Mona/3,Omar"),
-        ] {
-            assert_eq!(expand(vec![sheet("Orders", a), sheet("Customers", b)]).len(), 2, "{b}");
-        }
-    }
-
     #[test]
     fn tables_sharing_a_sheet_are_taken_apart() {
         let below = format!("{A}///Staff/Employee,Hours,Team/Ali,30,IT/Mona,35,HR/Omar,40,IT");
@@ -566,6 +526,38 @@ mod tests {
 
         let beside = "Month,Sales,,Employee,Hours/x,1,,Ali,30/y,2,,Mona,35/z,3,,Omar,40/x,4/y,5/z,6";
         assert_eq!(names(&expand(vec![sheet("S", beside)])), ["S: Month, Sales", "S: Employee, Hours"]);
+    }
+
+    #[test]
+    fn tables_that_touch_are_taken_apart_and_offered_whole() {
+        let staff = "Employee,Hours,Team/Ali,30,IT/Mona,35,HR/Omar,40,IT";
+        for (text, parts) in [
+            (format!("{A}/{staff}"), ["S: Branch, Amount", "S: Employee, Hours, Team"]),
+            (format!("{A}/Staff/{staff}"), ["S: Branch, Amount", "S: Staff"]),
+            (format!("{A}/{staff}/Sara,30,IT/Adam,35,HR/Nour,40,IT/Laila,41,HR"), ["S: Branch, Amount", "S: Employee, Hours, Team"]),
+            // The same kinds of column, told by a header that names a measure.
+            (format!("{A}/Employee,Salary/Ali,30/Mona,35/Omar,40"), ["S: Branch, Amount", "S: Employee, Salary"]),
+            ("Item,Sales,Employee,Hours/a,1,Ali,30/b,2,Mona,35/c,3,Omar,40/d,4/e,5/f,6/g,7".into(), ["S: Item, Sales", "S: Employee, Hours"]),
+            ("Item,Sales,Item,Sales/a,1,x,30/b,2,y,35/c,3,z,40".into(), ["S: Item, Sales", "S: Item, Sales (2)"]),
+        ] {
+            let out = expand(vec![sheet("S", &text)]);
+            assert_eq!(names(&out[..2]), parts, "{text}");
+            let whole = out.iter().find(|s| s.name == "S").expect("the whole sheet is offered");
+            assert_eq!(whole.origin, Origin::Whole { parts: parts.map(str::to_string).to_vec() });
+        }
+    }
+
+    #[test]
+    fn one_table_without_gaps_stays_whole() {
+        for text in [
+            // Words in a column of numbers, a repeated header, and columns filled in only so far.
+            "Name,Units,Price/a,1,10/b,2,20/c,3,30/d,none,missing/e,5,50/f,6,60/g,7,70",
+            "Branch,Amount/Cairo,10/Giza,20/Luxor,35/Branch,Amount/Cairo,11/Giza,21/Luxor,36",
+            "Task,Hours,Checked by,Score/a,1,Ali,5/b,2,Ali,6/c,3,Mona,7/d,4/e,5/f,6/g,7",
+            "Branch,Units,Amount,Units,Amount/Cairo,1,10,2,20/Giza,2,20,3,30/Luxor,3,35,4,40",
+        ] {
+            assert_eq!(names(&expand(vec![sheet("S", text)])), ["S"], "{text}");
+        }
     }
 
     #[test]
