@@ -13,7 +13,7 @@
   <a href="../../releases/latest"><b>Download the latest version</b></a>
 </p>
 
-`sheet-dash` is a working name. By Whobuiltdis. This repository holds the downloads only; there is no source code here.
+`sheet-dash` is a working name. By Whobuiltdis.
 
 ## Install
 
@@ -88,3 +88,17 @@ totals, category names and the facts on the dashboard) goes to the company that 
 ## Privacy
 No accounts and no tracking. sheet-dash sends nothing to the internet. The QR code uses your own
 Wi-Fi, and an AI assistant sees only what is described above, only if you connect one.
+
+## Build from source
+
+Needs Rust (with `rustup target add wasm32-unknown-unknown`), Node.js, and Inno Setup 6 for the installer.
+
+```powershell
+cd ui; npm install; npm run build; cd ..
+cargo build --release -p sheet-dash      # the app, in target\release
+cargo test --workspace                   # the tests
+.\setup\build-setup.ps1                  # the installer, in dist
+```
+
+`core` reads the file and does every calculation, `ui` draws it, `app` is the Windows window and `wasm` is the
+same calculations for the exported web page.
