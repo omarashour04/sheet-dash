@@ -1,14 +1,31 @@
 // Where the numbers come from: the Rust process in the app, or the same Rust as WebAssembly in an export.
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import type { Dashboard, Filters, Options, Resolved, Theme, Themes, View } from './types';
+import type { Format, Paper } from './exporting';
+import { lang, systemLanguage, t, type Lang } from './i18n';
+import type { Chart, Dashboard, Filters, Options, Resolved, Settings, Theme, Themes, View } from './types';
+
+/** What the page tells Rust about an export it prepared. */
+export interface Job {
+  parts: [number, number, number, number][];
+  paper: Paper;
+  background: [number, number, number];
+  filters: Filters;
+  colours: string[];
+}
 
 export interface Host {
   pick(): Promise<string | null>;
   load(path: string): Promise<Dashboard>;
   refix(options: Options): Promise<Dashboard>;
-  /** Writes the export; null when the user cancels. */
-  save(): Promise<string | null>;
+  /** Arranges the charts as given; null goes back to the automatic ones. */
+  setCharts(charts: Chart[] | null, options: Options): Promise<Dashboard>;
+  /** Asks where to save an export; null when the user cancels. */
+  chooseExport(format: Format): Promise<string | null>;
+  /** Lays the page out for pictures at a width, height and sharpness; null puts it back. */
+  emulate(size: [number, number, number] | null): Promise<void>;
+  /** Writes the chosen export and says where it went. */
+  writeExport(job: Job): Promise<string>;
   initialFile(): Promise<string | null>;
   onDrag(handler: (over: boolean, path: string | null) => void): void;
   themes(): Promise<Themes>;
@@ -19,8 +36,10 @@ export interface Host {
   importTheme(): Promise<Resolved | null>;
   shareTheme(theme: Theme): Promise<string | null>;
   deleteTheme(id: string): Promise<void>;
-  /** Where the program is, for an AI assistant's settings. */
-  programPath(): Promise<string>;
+  settings(): Promise<Settings>;
+  setLanguage(choice: 'auto' | Lang): Promise<Settings>;
+  /** Forgets every saved correction and chart arrangement. */
+  forget(): Promise<Settings>;
 }
 
 export interface Backend {
@@ -36,16 +55,21 @@ export function appBackend(): Backend {
       pick: () => invoke<string | null>('pick'),
       load: (path) => invoke<Dashboard>('load', { path }),
       refix: (options) => invoke<Dashboard>('refix', { options }),
-      save: () => invoke<string | null>('export_html'),
+      setCharts: (charts, options) => invoke<Dashboard>('set_charts', { charts, options }),
+      chooseExport: (format) => invoke<string | null>('choose_export', { format }),
+      emulate: (size) => invoke<void>('emulate', { size }),
+      writeExport: (job) => invoke<string>('write_export', { job }),
       initialFile: () => invoke<string | null>('initial_file'),
-      themes: () => invoke<Themes>('themes'),
+      themes: () => invoke<Themes>('themes', { lang: lang() }),
       useTheme: (id) => invoke<void>('use_theme', { id }),
-      previewTheme: (theme) => invoke<Resolved>('preview_theme', { theme }),
+      previewTheme: (theme) => invoke<Resolved>('preview_theme', { theme, lang: lang() }),
       saveTheme: (theme) => invoke<Resolved>('save_theme', { theme }),
       importTheme: () => invoke<Resolved | null>('import_theme'),
       shareTheme: (theme) => invoke<string | null>('share_theme', { theme }),
       deleteTheme: (id) => invoke<void>('delete_theme', { id }),
-      programPath: () => invoke<string>('connect_info'),
+      settings: () => invoke<Settings>('settings', { system: systemLanguage() }),
+      setLanguage: (choice) => invoke<Settings>('set_language', { choice }),
+      forget: () => invoke<Settings>('forget'),
       onDrag(handler) {
         void getCurrentWebview().onDragDropEvent(({ payload }) => {
           if (payload.type === 'enter' || payload.type === 'over') handler(true, null);
@@ -76,7 +100,7 @@ export async function exportBackend(data: string, wasmBase64: string): Promise<{
     new Uint8Array(wasm.memory.buffer, ptr, encoded.length).set(encoded);
     return [ptr, encoded.length];
   };
-  if (wasm.load(...send(data)) !== 1) throw new Error('The data in this file is damaged.');
+  if (wasm.load(...send(data)) !== 1) throw new Error(t('damaged'));
   const query = async (filters: Filters): Promise<View> => {
     const packed = wasm.query(...send(JSON.stringify(filters)));
     const ptr = Number(packed >> 32n);

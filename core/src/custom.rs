@@ -63,7 +63,7 @@ pub(crate) fn additive(data: &Dataset, y: Option<usize>, agg: Agg) -> bool {
 }
 
 /// The ways a chart can be drawn, the usual one first.
-pub(crate) fn styles(data: &Dataset, c: &Chart, items: usize) -> Vec<Style> {
+pub(crate) fn styles(data: &Dataset, c: &Chart) -> Vec<Style> {
     use Style::*;
     let parts = additive(data, c.y, c.agg);
     match c.kind {
@@ -77,8 +77,8 @@ pub(crate) fn styles(data: &Dataset, c: &Chart, items: usize) -> Vec<Style> {
         ChartKind::Stacked => vec![Line],
         ChartKind::Bars | ChartKind::Donut => {
             let mut out = if c.kind == ChartKind::Donut { vec![Donut, Pie, Bars, Columns] } else { vec![Bars, Columns, Donut, Pie] };
-            // A round chart needs parts of a whole, and few enough to tell apart.
-            if !parts || items > 12 {
+            // A round chart needs parts of a whole. Its slices are kept few by the query.
+            if !parts {
                 out.retain(|s| !matches!(s, Donut | Pie));
             }
             out
@@ -146,7 +146,7 @@ pub fn check(data: &Dataset, spec: &Spec, chart: &Chart) -> Result<Chart, &'stat
     c.title = c.title.trim().chars().take(120).collect();
     c.limit = c.limit.map(|n| n.clamp(2, 30));
     c.color = c.color.filter(|&n| n < 5);
-    c.style = c.style.filter(|s| styles(data, &c, 0).contains(s));
+    c.style = c.style.filter(|s| styles(data, &c).contains(s));
     Ok(c)
 }
 
@@ -174,7 +174,7 @@ mod tests {
         assert!(check(&data, &spec, &chart(ChartKind::Trend, None, Some(0))).is_err(), "no date column");
         let rate = check(&data, &spec, &chart(ChartKind::Donut, Some(2), Some(1))).unwrap();
         assert_eq!((rate.agg, rate.kind), (Agg::Average, ChartKind::Bars), "percentages are averaged, so no donut");
-        assert!(!styles(&data, &rate, 2).contains(&Style::Pie));
-        assert!(styles(&data, &chart(ChartKind::Donut, Some(2), Some(0)), 2).contains(&Style::Bars), "a donut can become bars");
+        assert!(!styles(&data, &rate).contains(&Style::Pie));
+        assert!(styles(&data, &chart(ChartKind::Donut, Some(2), Some(0))).contains(&Style::Bars), "a donut can become bars");
     }
 }

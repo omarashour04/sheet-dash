@@ -24,8 +24,36 @@ export interface Item {
 
 export interface Series { name: string; values: (number | null)[]; color: number; code: number | null; dimmed: boolean }
 
+export type ChartKind = 'trend' | 'bars' | 'donut' | 'stacked' | 'weekday' | 'histogram' | 'scatter' | 'compare';
+export type Style = 'columns' | 'bars' | 'line' | 'area' | 'donut' | 'pie' | 'dots';
+export type Sort = 'largest' | 'smallest' | 'name';
+
+/** One chart of the arrangement. Columns are named by their position. */
+export interface Chart {
+  kind: ChartKind;
+  title: string;
+  x: number | null;
+  y: number | null;
+  agg: Agg;
+  split: number | null;
+  cols: number[];
+  sort: Sort;
+  limit: number | null;
+  color: number | null;
+  labels: boolean | null;
+  wide: boolean | null;
+  style: Style | null;
+}
+
+/** The columns a chart can be built from. */
+export interface Menu {
+  measures: { col: number; name: string; agg: Agg; canSum: boolean }[];
+  groups: { col: number; name: string; splits: boolean }[];
+  date: number | null;
+}
+
 export interface ChartView {
-  kind: 'trend' | 'bars' | 'donut' | 'stacked' | 'weekday' | 'histogram' | 'scatter' | 'compare';
+  kind: ChartKind;
   title: string;
   unit: Unit;
   col: number | null;
@@ -37,6 +65,12 @@ export interface ChartView {
   y_name: string;
   x_unit: Unit;
   note: string;
+  color: number | null;
+  labels: boolean | null;
+  wide: boolean | null;
+  style: Style;
+  /** The ways this chart can be drawn. */
+  styles: Style[];
 }
 
 export interface FilterView {
@@ -55,7 +89,7 @@ export interface View {
   date: { name: string; min: number; max: number } | null;
 }
 
-export interface Spec { title: string; rtl: boolean; measure: number | null }
+export interface Spec { title: string; rtl: boolean; lang: 'en' | 'ar'; measure: number | null; charts: Chart[] }
 
 export type Fix =
   | { type: 'sheet'; options: string[]; current: number }
@@ -103,10 +137,22 @@ export interface Dashboard {
   options?: Options;
   /** The corrections are saved for the next file with these columns. */
   remembered?: boolean;
+  menu?: Menu;
+  /** The user has arranged the charts. */
+  shaped?: boolean;
 }
 
 export interface ThemeMode { page: string; card: string; text: string; muted: string; header: string; accent: string; charts: string[] }
 export interface Theme { name: string; light: ThemeMode; dark: ThemeMode }
 /** A theme worked out by Rust: CSS variables for each mode. */
 export interface Resolved { id: string; builtIn: boolean; theme: Theme; light: Record<string, string>; dark: Record<string, string>; warnings: string[] }
+export interface Settings {
+  language: 'auto' | 'en' | 'ar';
+  /** The language to show before any file is open. */
+  lang: 'en' | 'ar';
+  remembered: number;
+  folder: string;
+  program: string;
+}
+
 export interface Themes { all: Resolved[]; current: string }

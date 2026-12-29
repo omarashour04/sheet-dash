@@ -9,6 +9,8 @@ use crate::model::*;
 
 /// Most bars a category chart draws before the rest become "Other".
 const TOP: usize = 10;
+/// Most slices of a round chart, one per palette colour, before the rest become "Other".
+const SLICES: usize = 5;
 /// Most points a scatter draws.
 const POINTS: usize = 1500;
 
@@ -349,10 +351,12 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
             let mut order: Vec<usize> = (0..words.len()).filter(|&i| totals[i].rows > 0 || is_picked(i)).collect();
             order.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
             let mut rest = Vec::new();
+            let round = matches!(c.style, Some(Style::Pie | Style::Donut)) || (c.kind == ChartKind::Donut && c.style.is_none());
             let most = c.limit.map_or(TOP, |n| n.clamp(2, 30));
+            let most = if round { most.min(SLICES) } else { most };
             // One leftover is shown as itself unless the user set the number.
             let spare = usize::from(c.limit.is_none());
-            if (c.kind == ChartKind::Bars || c.limit.is_some()) && order.len() > most + spare {
+            if (c.kind == ChartKind::Bars || c.limit.is_some() || round) && order.len() > most + spare {
                 // A chosen category stays on the chart even when it is a small one.
                 let mut top: Vec<usize> = order.iter().copied().filter(|&i| is_picked(i)).take(most).collect();
                 for &i in &order {
@@ -466,7 +470,7 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
 
 /// The way the chart is drawn, chosen from the ways that suit what it shows.
 fn dress(data: &Dataset, c: &Chart, mut view: ChartView) -> ChartView {
-    view.styles = custom::styles(data, c, view.items.len());
+    view.styles = custom::styles(data, c);
     view.style = c.style.filter(|s| view.styles.contains(s)).unwrap_or(view.styles[0]);
     view
 }

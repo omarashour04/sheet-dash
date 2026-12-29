@@ -77,7 +77,7 @@ try {
   console.log('clicked a month:', await text('.kpi strong'), await text('.shown'));
   await page.shot(join(out, 'filter-month.png'));
   await page.run(`[...document.querySelectorAll('#filters button')].find((b) => b.textContent === 'Clear filters').click()`);
-  await page.run(`document.querySelector('#charts .card-head button').click()`);
+  await page.run(`document.querySelector('#charts .card-actions button:not(.edit-chart)').click()`);
   await sleep(600);
   console.log('table rows:', await page.run(`document.querySelectorAll('#charts .table:not([hidden]) tbody tr').length`));
 
@@ -95,12 +95,27 @@ try {
   console.log('Units as category:', await text('.kpi span'));
   await page.run(`document.querySelector('#drawer .card-head button').click()`);
 
-  // The export warning, without opening the save window.
+  // The export window, without opening the save window.
   await page.run(`document.querySelector('#export').click()`);
   await sleep(300);
-  console.log('warning:', await text('#warn-text'));
-  await page.shot(join(out, 'export-warning.png'));
-  await page.run(`document.querySelector('#warn').close('no')`);
+  console.log('export formats:', await text('#export-window .formats label'));
+  await page.run(`[...document.querySelectorAll('#export-window input')].at(-1).click()`);
+  console.log('web page warning:', await text('.export-about'));
+  await page.shot(join(out, 'export-window.png'));
+  await page.run(`document.querySelector('#export-window').close('no')`);
+
+  // A chart is changed, and the settings page opens.
+  await page.run(`document.querySelectorAll('#charts .edit-chart')[1].click()`);
+  await sleep(500);
+  console.log('chart types:', await text('#editor .segments[aria-label="Chart type"] button'));
+  await page.run(`[...document.querySelectorAll('#editor button')].find((b) => b.textContent === 'Pie')?.click()`);
+  await sleep(1500);
+  await page.shot(join(out, 'chart-editor.png'));
+  await page.run(`document.querySelector('#gear').click()`);
+  await sleep(900);
+  console.log('settings:', await text('#settings h3'));
+  await page.shot(join(out, 'settings.png'));
+  await page.run(`document.querySelector('#gear').click()`);
 
   const outside = page.requests.filter((u) => !/^(https?:\/\/(tauri|ipc)\.localhost|data:)/.test(u));
   console.log('requests outside the app:', outside.length ? outside.join(' ') : 'none');

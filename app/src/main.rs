@@ -2,7 +2,12 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod capture;
+mod excel;
 mod mcp;
+mod pdf;
+mod pptx;
+mod save;
 mod settings;
 mod themes;
 
@@ -27,6 +32,8 @@ struct Open {
 #[derive(Default)]
 pub(crate) struct Current {
     open: Mutex<Option<Arc<Open>>>,
+    /// Where the next export goes, as chosen in the save window.
+    pub(crate) target: Mutex<Option<(save::Format, PathBuf)>>,
     /// The language chosen in Settings, and the one Windows is in.
     pub(crate) speak: Mutex<Speak>,
 }
@@ -219,34 +226,6 @@ pub(crate) fn never_the_source(source: &Path, target: &Path, lang: Lang) -> Resu
     Ok(())
 }
 
-fn save_failed(lang: Lang, e: impl std::fmt::Display) -> String {
-    format!("{} {e}", lang.pick("Couldn't save the file:", "تعذّر حفظ الملف:"))
-}
-
-fn write_export(open: &Open, target: &Path) -> Result<(), String> {
-    let a = &open.analysis;
-    never_the_source(&open.path, target, a.spec.lang)?;
-    let colours = library::current(&library::home());
-    let html = export::page(TEMPLATE, &a.dataset, &a.spec, &a.assumptions, Some(&colours));
-    std::fs::write(target, html).map_err(|e| save_failed(a.spec.lang, e))
-}
-
-#[tauri::command]
-async fn export_html(window: WebviewWindow, current: State<'_, Current>) -> Result<Option<String>, String> {
-    let open = current.get()?;
-    worker(move || {
-        let name = format!("{} dashboard.html", open.analysis.spec.title);
-        let mut dialog = rfd::FileDialog::new().set_parent(&window).set_title("Save the dashboard").add_filter("Web page", &["html"]).set_file_name(name);
-        if let Some(folder) = open.path.parent() {
-            dialog = dialog.set_directory(folder);
-        }
-        let Some(target) = dialog.save_file() else { return Ok(None) };
-        write_export(&open, &target)?;
-        Ok(Some(target.to_string_lossy().into_owned()))
-    })
-    .await
-}
-
 /// A file given on the command line, such as one dragged onto the program's icon.
 #[tauri::command]
 fn initial_file() -> Option<String> {
@@ -272,7 +251,9 @@ fn main() {
             settings::set_language,
             settings::forget,
             pick,
-            export_html,
+            save::choose_export,
+            save::emulate,
+            save::write_export,
             initial_file,
             themes::themes,
             themes::use_theme,

@@ -2680,12 +2680,17 @@ dependencies = [
 name = "sheet-dash"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "rfd",
+ "rust_xlsxwriter",
  "serde",
  "serde_json",
  "sheetdash-core",
  "tauri",
  "tauri-build",
+ "webview2-com",
+ "windows-core",
+ "zip",
 ]
 
 [[package]]

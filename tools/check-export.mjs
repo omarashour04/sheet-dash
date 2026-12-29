@@ -42,17 +42,20 @@ try {
   const bar = () => page.run("getComputedStyle(document.documentElement).getPropertyValue('--bar').trim()");
   const button = (text) => `[...document.querySelectorAll('button')].find((b) => b.textContent.startsWith(${JSON.stringify(text)}))`;
 
-  await click($('themes'));
-  await page.until("document.querySelectorAll('.swatches button').length === 4");
+  // Themes live on the settings page; the gear opens and closes it.
+  const settings = async (open) => {
+    await click($('gear'));
+    if (open) await page.until("document.querySelectorAll('.swatches button').length >= 4 && !!document.querySelector('.colours input')");
+  };
+  await settings(true);
   await page.shot(join(folder, 'themes-panel.png'));
   for (const name of ['Forest', 'Brick', 'Graphite']) {
     await click(button(name));
     await page.until(`document.querySelector('.swatches button[aria-pressed="true"]')?.textContent === '${name}'`);
-    await click($('themes'));
+    await settings(false);
     await sleep(900);
     await page.shot(join(folder, `theme-${name.toLowerCase()}.png`));
-    await click($('themes'));
-    await page.until("document.querySelectorAll('.swatches button').length >= 4");
+    await settings(true);
   }
 
   // Try a colour, close without saving: the old one must come back.
@@ -61,10 +64,10 @@ try {
   await pickColour('#7a1f5c');
   await page.until("getComputedStyle(document.documentElement).getPropertyValue('--bar').trim() === '#7a1f5c'");
   check('a colour previews at once', true);
-  await click($('themes'));
+  await settings(false);
   check('closing without saving puts it back', (await bar()) === before, await bar());
 
-  await click($('themes'));
+  await settings(true);
   await pickColour('#512b1d');
   await click(button('Save theme'));
   await page.until("document.querySelectorAll('.swatches button').length === 5");
@@ -75,17 +78,13 @@ try {
   await page.until("document.querySelectorAll('.swatches button').length === 6");
   check('an uploaded theme is used', (await bar()) === '#0b3d5c', await bar());
   await page.shot(join(folder, 'theme-imported.png'));
-  await click($('themes'));
-
-  await click($('ai'));
-  await page.until("document.getElementById('ai-dialog').open");
-  check('shows how to connect an AI', await page.run("document.getElementById('ai-dialog').textContent.includes('--mcp')"));
-  await page.shot(join(folder, 'ai-dialog.png'));
-  await page.run("document.getElementById('ai-dialog').close()");
+  check('shows how to connect an AI', await page.run("document.getElementById('settings').textContent.includes('--mcp')"));
+  await settings(false);
 
   await click($('export'));
-  await page.until("document.getElementById('warn').open");
-  await click("document.querySelector('#warn button[value=yes]')");
+  await page.until("document.getElementById('export-window').open");
+  await click("[...document.querySelectorAll('#export-window input')].at(-1)");
+  await click("document.querySelector('#export-window button[value=yes]')");
   check('save dialog', true, await dialog(app.pid, exported));
   await page.until("document.getElementById('status').textContent.startsWith('Saved')");
   const said = await page.run("document.getElementById('status').textContent");
@@ -108,7 +107,7 @@ try {
   const rows = () => page.run("document.querySelector('.shown').textContent");
   check('the file opens with no network', (await rows()) === '600 rows', await rows());
   check('it keeps the chosen colours', (await page.run("getComputedStyle(document.documentElement).getPropertyValue('--bar').trim()")) === '#0b3d5c');
-  check('app-only buttons are hidden', await page.run("['open', 'export', 'themes', 'ai'].every((id) => document.getElementById(id).hidden)"));
+  check('app-only buttons are hidden', await page.run("['open', 'export', 'gear'].every((id) => document.getElementById(id).hidden)"));
   await page.shot(join(folder, 'exported.png'));
   await page.run("document.querySelector('details.pick input').click()");
   await page.until("document.querySelector('.shown').textContent.includes(' of ')");

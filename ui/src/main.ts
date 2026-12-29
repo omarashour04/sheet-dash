@@ -1,12 +1,16 @@
 import './style.css';
 import logo from './logo.svg?raw';
 import pkg from '../package.json';
-import { appBackend, exportBackend, type Backend } from './backend';
+import { appBackend, exportBackend, type Backend, type Job } from './backend';
 import * as charts from './charts';
+import { editor, fresh } from './editor';
+import { askExport, type Choice, type Format } from './exporting';
 import * as format from './format';
+import { lang, phrase, setLanguage, systemLanguage, t, type Word } from './i18n';
 import { progress, sunset } from './scene';
-import { aiDialog, applyColours, setupThemes, themePanel } from './themes';
-import type { Agg, Assumption, ChartView, Dashboard, DateOrder, Filters, Fix, Kind, KpiView, Options, Unit, View } from './types';
+import { showSettings, type Mode, type Page } from './settings';
+import { applyColours, reloadThemes, setupThemes, showThemes } from './themes';
+import type { Agg, Assumption, Chart, ChartView, Dashboard, DateOrder, Filters, Fix, Kind, KpiView, Options, Settings, Unit, View } from './types';
 
 // ---------- small DOM helpers. Cell text only ever goes in through textContent. ----------
 
@@ -24,8 +28,10 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Props = {}, ..
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
-/** An English phrase that may hold Arabic names: it reads left to right even in a right-to-left layout. */
-const english = (text: string) => el('bdi', { dir: 'ltr' }, text);
+/** Small pictures for the buttons, drawn in square "pixels". */
+const icon = (path: string) => `<svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" shape-rendering="crispEdges"><path fill="currentColor" d="${path}"/></svg>`;
+const EXPORT_ICON = icon('M7 1h2v7h2v2H9v2H7v-2H5V8h2zM2 9h2v4h8V9h2v6H2z');
+const GEAR_ICON = icon('M6 1h4v2h2v1h2v3h-1v2h1v3h-2v1h-2v2H6v-2H4v-1H2V9h1V7H2V4h2V3h2zm0 5v4h4V6z');
 
 const embedded = document.getElementById('data');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -36,12 +42,11 @@ $('root').innerHTML = `
   <span class="logo">${logo}</span>
   <div class="title"><h1 id="title">sheet-dash</h1><p id="meta"></p></div>
   <nav>
-    <button id="open" hidden>Open another file</button>
-    <button id="assumed" hidden aria-controls="drawer">What I assumed <b id="count"></b></button>
-    <button id="themes" hidden aria-controls="themes-panel">Themes</button>
-    <button id="ai" hidden>Use with AI</button>
-    <button id="export" class="primary" hidden>Export</button>
-    <button id="theme"></button>
+    <button id="open" hidden></button>
+    <button id="assumed" hidden aria-controls="drawer"><span></span> <b id="count"></b></button>
+    <button id="export" class="primary icon" hidden>${EXPORT_ICON}</button>
+    <button id="gear" class="icon" hidden aria-controls="settings">${GEAR_ICON}</button>
+    <button id="theme" hidden></button>
   </nav>
 </header>
 <p id="notice" role="alert" hidden></p>
@@ -50,9 +55,9 @@ $('root').innerHTML = `
     ${sunset()}
     <div class="drop-card">
       <span class="logo big">${logo}</span>
-      <h2>Drop a spreadsheet here</h2>
-      <p>Excel or CSV. The dashboard builds itself, and nothing leaves this PC.</p>
-      <button id="choose" class="primary">Open a file</button>
+      <h2 id="drop-title"></h2>
+      <p id="drop-text"></p>
+      <button id="choose" class="primary"></button>
       <p id="error" role="alert" hidden></p>
       <div id="reading" hidden></div>
     </div>
@@ -61,22 +66,17 @@ $('root').innerHTML = `
     <div id="filters"></div>
     <div id="kpis"></div>
     <div id="charts"></div>
-    <div id="insights" class="card"><h3>What stands out</h3><ul id="facts"></ul></div>
+    <div id="chart-tools" hidden></div>
+    <div id="insights" class="card"><h3 id="facts-title"></h3><ul id="facts"></ul></div>
   </section>
+  <section id="settings" hidden></section>
 </main>
 <footer><span id="status" role="status"></span><span class="by">by Whobuiltdis</span><span class="version">v${pkg.version}</span></footer>
-<aside id="drawer" class="drawer" hidden aria-label="What I assumed"></aside>
-<aside id="themes-panel" class="drawer" hidden aria-label="Themes"></aside>
-<dialog id="ask" aria-label="Questions about this file"></dialog>
-<dialog id="ai-dialog" aria-label="Use with AI"></dialog>
+<aside id="drawer" class="drawer" hidden></aside>
+<aside id="editor" class="drawer" hidden></aside>
+<dialog id="ask"></dialog>
 <div id="busy" hidden></div>
-<dialog id="warn" aria-labelledby="warn-title">
-  <form method="dialog">
-    <h2 id="warn-title">Save this dashboard as a web page?</h2>
-    <p id="warn-text"></p>
-    <div class="end"><button value="no" class="quiet">Cancel</button><button value="yes" class="primary">Choose where to save</button></div>
-  </form>
-</dialog>`;
+<dialog id="export-window" aria-labelledby="export-title"></dialog>`;
 
 let backend: Backend;
 let dash: Dashboard | null = null;
@@ -89,25 +89,83 @@ function freshOptions(): Options {
   return { sheet: null, headerRow: null, kinds: {}, aggs: {}, dateOrders: {}, keepTotals: false, main: null, by: null };
 }
 
-// ---------- theme ----------
+// ---------- light or dark, and motion ----------
 
-function storedTheme(): string | null {
+function stored(key: string): string | null {
   try {
-    return localStorage.getItem('theme');
+    return localStorage.getItem(key);
   } catch {
     return null;
   }
 }
 
-function setTheme(theme: 'light' | 'dark') {
+function keep(key: string, value: string | null) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // A file opened from disk may not allow storage; the choice just isn't remembered.
+  }
+}
+
+const mode = (): Mode => (stored('theme') as 'light' | 'dark' | null) ?? 'system';
+const still = () => capturing || reducedMotion.matches || stored('motion') === 'off';
+
+/** Puts the chosen light or dark mode on screen. */
+function applyMode() {
+  const chosen = mode();
+  const theme = chosen === 'system' ? (darkSystem.matches ? 'dark' : 'light') : chosen;
   document.documentElement.dataset.theme = theme;
-  $('theme').textContent = theme === 'dark' ? 'Light' : 'Dark';
-  $('theme').title = `Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`;
+  $('theme').textContent = t(theme === 'dark' ? 'light' : 'dark');
+  $('theme').title = t(theme === 'dark' ? 'toLight' : 'toDark');
   applyColours();
   drawCharts(true);
 }
 
-const systemTheme = () => (darkSystem.matches ? 'dark' : 'light');
+function setMode(next: Mode) {
+  keep('theme', next === 'system' ? null : next);
+  applyMode();
+}
+
+function setStill(off: boolean) {
+  keep('motion', off ? 'off' : null);
+  document.documentElement.toggleAttribute('data-still', off);
+  drawCharts(true);
+}
+
+// ---------- language ----------
+
+/** The language before a file is open, from Settings and Windows. */
+let resting: 'en' | 'ar' = 'en';
+
+/** The note at the foot of the window, kept as words so it follows the language. */
+let note: { word: Word; values: string[] } | null = null;
+
+function status(word: Word | null, ...values: string[]) {
+  note = word && { word, values };
+  $('status').textContent = note ? t(note.word, ...note.values) : '';
+}
+
+/** Writes the fixed words of the window in a language. */
+function speak(next: 'en' | 'ar') {
+  setLanguage(next);
+  $('status').textContent = note ? t(note.word, ...note.values) : '';
+  $('open').textContent = t('open');
+  $('assumed').querySelector('span')!.textContent = t('assumed');
+  for (const [id, word] of [['export', 'export'], ['gear', 'settings']] as [string, Word][]) {
+    $(id).dataset.tip = t(word);
+    $(id).setAttribute('aria-label', t(word));
+  }
+  $('drop-title').textContent = t('dropTitle');
+  $('drop-text').textContent = t('dropText');
+  $('choose').textContent = t('openFile');
+  $('facts-title').textContent = t('standsOut');
+  $('drawer').setAttribute('aria-label', t('assumed'));
+  $('ask').setAttribute('aria-label', t('askLabel'));
+  const theme = document.documentElement.dataset.theme;
+  $('theme').textContent = t(theme === 'dark' ? 'light' : 'dark');
+  $('theme').title = t(theme === 'dark' ? 'toLight' : 'toDark');
+}
 
 // ---------- numbers that count up ----------
 
@@ -117,7 +175,7 @@ function countUp(node: HTMLElement, from: number, to: number | null, unit: Unit)
   const final = format.value(to, unit);
   const run = (counting.get(node) ?? 0) + 1;
   counting.set(node, run);
-  if (reducedMotion.matches || to === null || from === to) {
+  if (still() || to === null || from === to) {
     node.textContent = final;
     return;
   }
@@ -173,7 +231,7 @@ function buildKpis(kpis: KpiView[]) {
       spark.setAttribute('preserveAspectRatio', 'none');
       spark.setAttribute('aria-hidden', 'true');
       tiles.push({ value, spark, shown: 0 });
-      return el('div', { className: 'card kpi', style: `--i:${i}` }, el('span', {}, english(k.label)), value, spark);
+      return el('div', { className: 'card kpi', style: `--i:${i}` }, el('span', {}, phrase(k.label)), value, spark);
     }),
   );
 }
@@ -190,7 +248,7 @@ function updateKpis(kpis: KpiView[]) {
 
 // ---------- charts ----------
 
-interface Card { body: HTMLElement; table: HTMLElement; note: HTMLElement; chart: charts.echarts.ECharts | null; asTable: boolean }
+interface Card { node: HTMLElement; wide: boolean; body: HTMLElement; table: HTMLElement; note: HTMLElement; chart: charts.echarts.ECharts | null; asTable: boolean }
 let cards: Card[] = [];
 
 const resizer = new ResizeObserver((entries) => {
@@ -200,22 +258,27 @@ const resizer = new ResizeObserver((entries) => {
   }
 });
 
+/** Which charts take a whole row: the chosen ones, the trend, and any that would be left alone. */
+function layout(list: ChartView[]): boolean[] {
+  const wide = list.map((c) => c.wide ?? c.kind === 'trend');
+  let alone = -1;
+  const fill = () => {
+    if (alone >= 0 && list[alone].wide === null) wide[alone] = true;
+    alone = -1;
+  };
+  list.forEach((_, i) => {
+    if (wide[i]) fill();
+    else alone = alone < 0 ? i : -1;
+  });
+  fill();
+  return wide;
+}
+
 function buildCharts(list: ChartView[]) {
   cards.forEach((c) => c.chart?.dispose());
   resizer.disconnect();
   cards = [];
-  // The trend takes a whole row, and one more chart does if the rest are odd in number.
-  const wide = new Set<number>();
-  const first = list.findIndex((c) => c.kind === 'trend');
-  if (first >= 0) wide.add(first);
-  if ((list.length - wide.size) % 2 === 1) {
-    const extra = list.findIndex((c, i) => !wide.has(i) && c.kind === 'stacked');
-    wide.add(extra >= 0 ? extra : list.length - 1);
-  }
-  // Narrow cards pair up in order, so whole-row ones go where they don't leave a gap.
-  const narrow = list.map((_, i) => i).filter((i) => !wide.has(i));
-  const rows: number[] = [...wide].filter((i) => i === first);
-  rows.push(...narrow, ...[...wide].filter((i) => i !== first));
+  const wide = layout(list);
 
   const nodes: HTMLElement[] = [];
   list.forEach((chart, i) => {
@@ -223,26 +286,126 @@ function buildCharts(list: ChartView[]) {
     const body = el('div', { className: 'chart', dir: 'ltr' });
     const table = el('div', { className: 'table', hidden: true });
     const note = el('p', { className: 'note', hidden: true });
-    const toggle = el('button', { className: 'quiet', type: 'button', ariaPressed: 'false' }, 'Table');
+    const toggle = el('button', { className: 'quiet', type: 'button', ariaPressed: 'false' }, t('table'));
+    const change = el('button', { className: 'quiet edit-chart', type: 'button', hidden: !backend.host }, t('edit'));
+    change.onclick = () => edit(i);
     const card = el(
       'article',
-      { className: `card${wide.has(i) ? ' wide' : ''}`, style: `--i:${i + 2}; order:${rows.indexOf(i)}` },
-      el('div', { className: 'card-head' }, el('h3', {}, english(chart.title)), toggle),
+      { className: `card${wide[i] ? ' wide' : ''}`, style: `--i:${i + 2}` },
+      el('div', { className: 'card-head' }, el('h3', {}, phrase(chart.title)), el('div', { className: 'card-actions' }, change, toggle)),
       body,
       table,
       note,
     );
-    const state: Card = { body, table, note, chart: null, asTable: false };
+    const state: Card = { node: card, wide: wide[i], body, table, note, chart: null, asTable: false };
     cards.push(state);
     toggle.onclick = () => {
       state.asTable = !state.asTable;
-      toggle.textContent = state.asTable ? 'Chart' : 'Table';
+      toggle.textContent = t(state.asTable ? 'chart' : 'table');
       toggle.ariaPressed = String(state.asTable);
       drawChart(i, true);
     };
     nodes.push(card);
   });
   $('charts').replaceChildren(...nodes);
+}
+
+// ---------- changing charts ----------
+
+/** The chart the side panel is changing. */
+let editing: number | null = null;
+
+function edit(i: number | null) {
+  editing = i;
+  cards.forEach((c, n) => c.node.classList.toggle('editing', n === i));
+  $('editor').hidden = i === null;
+  document.body.classList.toggle('editing', i !== null);
+  if (i === null) return;
+  toggleDrawer(false);
+  buildEditor();
+  $('editor').scrollTop = 0;
+  // The panel takes room from the board first, so the chart is brought into view after that.
+  requestAnimationFrame(() => cards[i]?.node.scrollIntoView({ block: 'nearest' }));
+}
+
+function buildEditor() {
+  const i = editing;
+  if (i === null || !dash?.menu) return;
+  const list = dash.spec.charts;
+  const chart = list[i];
+  const shownAs = view.charts[i];
+  if (!chart || !shownAs) return edit(null);
+  const swap = (by: -1 | 1) => {
+    const next = [...list];
+    [next[i], next[i + by]] = [next[i + by], next[i]];
+    editing = i + by;
+    void arrange(next);
+  };
+  $('editor').replaceChildren(
+    ...editor({
+      chart,
+      view: shownAs,
+      menu: dash.menu,
+      main: dash.spec.measure,
+      wide: cards[i]?.wide ?? false,
+      first: i === 0,
+      last: i === list.length - 1,
+      change: (next) => void arrange(list.map((c, n) => (n === i ? next : c))),
+      move: swap,
+      remove: () => {
+        edit(null);
+        void arrange(list.filter((_, n) => n !== i));
+      },
+      close: () => edit(null),
+    }),
+  );
+}
+
+function buildChartTools() {
+  const tools = $('chart-tools');
+  tools.hidden = !backend.host || !dash?.menu;
+  if (tools.hidden || !dash?.menu) return;
+  const menu = dash.menu;
+  const add = el('button', { type: 'button', className: 'edit-chart', disabled: dash.spec.charts.length >= 24 }, t('addChart'));
+  add.onclick = async () => {
+    const kind = menu.groups.length ? 'bars' : menu.date !== null ? 'trend' : menu.measures.length ? 'histogram' : null;
+    if (!kind || !dash) return;
+    const count = dash.spec.charts.length;
+    await arrange([...dash.spec.charts, fresh(kind, menu, dash.spec.measure)]);
+    if (dash && dash.spec.charts.length > count) edit(count);
+  };
+  const reset = el('button', { type: 'button', className: 'quiet', hidden: !dash.shaped }, t('resetCharts'));
+  reset.onclick = () => {
+    edit(null);
+    void arrange(null);
+  };
+  tools.replaceChildren(add, reset);
+}
+
+/** Puts a new arrangement of charts on screen, keeping the filters and the place in the page. */
+async function arrange(list: Chart[] | null) {
+  const mine = ++request;
+  const at = $('main').scrollTop;
+  try {
+    const next = await backend.host!.setCharts(list, options);
+    const shown = filters.dates || filters.cats.length ? await backend.query(filters) : next.view;
+    if (mine !== request) return;
+    dash = next;
+    view = shown;
+    // The cards are new, but this is not a new dashboard: they don't rise in again.
+    $('charts').classList.add('settled');
+    buildCharts(shown.charts);
+    buildChartTools();
+    apply(shown);
+    $('insights').style.setProperty('--i', String(shown.charts.length + 2));
+    $('main').scrollTop = at;
+    cards.forEach((c, n) => c.node.classList.toggle('editing', n === editing));
+    buildEditor();
+    notice('');
+  } catch (e) {
+    notice(String(e));
+    buildEditor();
+  }
 }
 
 function tableOf(chart: ChartView): HTMLTableElement {
@@ -253,11 +416,11 @@ function tableOf(chart: ChartView): HTMLTableElement {
     head = [chart.x_name, chart.y_name];
     body = chart.points.slice(0, 200).map(([x, y]) => [format.value(x, chart.x_unit), show(y)]);
   } else if (chart.kind === 'stacked') {
-    head = ['Period', ...chart.series.map((s) => s.name)];
+    head = [t('period'), ...chart.series.map((s) => s.name)];
     body = chart.items.map((item, i) => [item.label, ...chart.series.map((s) => show(s.values[i]))]);
   } else {
-    const shares = chart.kind === 'donut';
-    head = [chart.x_name || 'Column', chart.y_name, ...(shares ? ['Share'] : [])];
+    const shares = chart.items.some((item) => item.share !== null);
+    head = [chart.x_name || t('column'), chart.y_name, ...(shares ? [t('share')] : [])];
     body = chart.items.map((item, i) => [item.label, show(chart.series[0]?.values[i]), ...(shares ? [item.share === null ? '–' : format.share(item.share)] : [])]);
   }
   return el(
@@ -273,7 +436,7 @@ function drawChart(i: number, replace: boolean) {
   const chart = view.charts[i];
   if (!card || !chart) return;
   const empty = chart.series.every((s) => s.values.every((v) => v === null || v === 0)) && chart.points.length === 0;
-  const note = [chart.kind === 'scatter' && card.asTable && chart.points.length > 200 ? 'The first 200 rows' : chart.note, empty ? 'No rows match these filters.' : ''].filter(Boolean).join(' · ');
+  const note = [chart.kind === 'scatter' && card.asTable && chart.points.length > 200 ? t('first200') : chart.note, empty ? t('noMatch') : ''].filter(Boolean).join(' · ');
   card.note.textContent = note;
   card.note.hidden = !note;
   card.body.hidden = card.asTable;
@@ -288,7 +451,7 @@ function drawChart(i: number, replace: boolean) {
     resizer.observe(card.body);
   }
   const rtl = dash?.spec.rtl ?? false;
-  const option = charts.option(chart, { theme: charts.readTheme(), rtl, animate: !reducedMotion.matches, width: card.body.clientWidth });
+  const option = charts.option(chart, { theme: charts.readTheme(), rtl, animate: !still(), width: card.body.clientWidth });
   card.chart.setOption(option, { notMerge: replace });
 }
 
@@ -321,7 +484,7 @@ function wireClicks(chart: charts.echarts.ECharts, i: number) {
     const data = view.charts[i];
     const p = event as { componentType: string; dataIndex: number; seriesIndex: number; value: unknown };
     if (data.kind === 'bars' || data.kind === 'donut') {
-      const index = p.componentType === 'yAxis' ? data.items.findIndex((item) => item.label === p.value) : p.dataIndex;
+      const index = p.componentType === 'yAxis' || p.componentType === 'xAxis' ? data.items.findIndex((item) => item.label === p.value) : p.dataIndex;
       const item = data.items[index];
       if (item && data.col !== null) toggleCodes(data.col, item.codes);
     } else if (data.kind === 'stacked' && p.componentType === 'series') {
@@ -351,14 +514,14 @@ function buildFilters(first: View) {
   const measures = dash?.measures ?? [];
   if (backend.host && measures.length > 1) {
     const names = [...measures].sort((a, b) => a.localeCompare(b)).map((name): [string, string] => [name, name]);
-    nodes.push(el('label', { className: 'inline about' }, 'About', select('What the dashboard is about', names, measures[0], (name) => void correct((o) => (o.main = name)))));
+    nodes.push(el('label', { className: 'inline about' }, t('about'), select(t('aboutLabel'), names, measures[0], (name) => void correct((o) => (o.main = name)))));
   }
   if (first.date) {
     const { name, min, max } = first.date;
     const from = el('input', { type: 'date', min: format.isoDay(min), max: format.isoDay(max) });
     const to = el('input', { type: 'date', min: format.isoDay(min), max: format.isoDay(max) });
-    from.setAttribute('aria-label', `${name} from`);
-    to.setAttribute('aria-label', `${name} to`);
+    from.setAttribute('aria-label', t('dateFrom', name));
+    to.setAttribute('aria-label', t('dateTo', name));
     const change = () => {
       const a = format.dayNumber(from.value) ?? min;
       const b = format.dayNumber(to.value) ?? max;
@@ -366,7 +529,7 @@ function buildFilters(first: View) {
     };
     from.onchange = change;
     to.onchange = change;
-    nodes.push(el('div', { className: 'date-filter' }, el('span', { dir: 'auto' }, name), from, el('span', {}, 'to'), to));
+    nodes.push(el('div', { className: 'date-filter' }, el('span', { dir: 'auto' }, name), from, el('span', {}, t('to')), to));
     filterControls.push({
       sync() {
         const [a, b] = filters.dates ?? [min, max];
@@ -376,7 +539,7 @@ function buildFilters(first: View) {
     });
   }
   for (const filter of first.filters) {
-    const summary = el('summary', { dir: 'ltr' });
+    const summary = el('summary', { dir: 'auto' });
     const boxes = new Map<number, { input: HTMLInputElement; count: HTMLElement }>();
     const list = el('div', { className: 'options' });
     for (const option of filter.options) {
@@ -392,7 +555,7 @@ function buildFilters(first: View) {
         const fresh = next.filters.find((f) => f.col === filter.col);
         if (!fresh) return;
         const chosen = fresh.options.filter((o) => o.selected);
-        summary.textContent = `${filter.name}: ${chosen.length === 0 ? 'All' : chosen.length === 1 ? chosen[0].label : `${chosen.length} chosen`}`;
+        summary.textContent = `${filter.name}: ${chosen.length === 0 ? t('all') : chosen.length === 1 ? chosen[0].label : t('chosen', chosen.length)}`;
         summary.classList.toggle('on', chosen.length > 0);
         for (const o of fresh.options) {
           const box = boxes.get(o.code);
@@ -403,17 +566,17 @@ function buildFilters(first: View) {
       },
     });
   }
-  const clear = el('button', { className: 'quiet', type: 'button', hidden: true }, 'Clear filters');
+  const clear = el('button', { className: 'quiet', type: 'button', hidden: true }, t('clearFilters'));
   clear.onclick = () => {
     filters = { dates: null, cats: [] };
     void refresh();
   };
-  const shown = el('span', { className: 'shown', dir: 'ltr' });
+  const shown = el('span', { className: 'shown' });
   filterControls.push({
     sync(next) {
       clear.hidden = !filters.dates && filters.cats.length === 0;
       const rows = next.rows.toLocaleString('en-US');
-      shown.textContent = next.rows === next.total ? `${rows} rows` : `${rows} of ${next.total.toLocaleString('en-US')} rows`;
+      shown.textContent = next.rows === next.total ? t('rows', rows) : t('rowsOf', rows, next.total.toLocaleString('en-US'));
     },
   });
   nodes.push(clear, shown);
@@ -426,7 +589,7 @@ function apply(next: View) {
   updateKpis(next.kpis);
   drawCharts(false);
   filterControls.forEach((c) => c.sync(next));
-  $('facts').replaceChildren(...next.insights.map((text) => el('li', {}, english(text))));
+  $('facts').replaceChildren(...next.insights.map((text) => el('li', {}, phrase(text))));
 }
 
 async function refresh() {
@@ -444,24 +607,26 @@ async function refresh() {
 function heading(next: Dashboard) {
   $('title').textContent = next.spec.title;
   document.title = `${next.spec.title} – sheet-dash`;
-  const t = next.table;
-  $('meta').dir = 'ltr';
-  $('meta').textContent = t
-    ? [`${t.rows.toLocaleString('en-US')} rows`, `${t.columns} columns`, t.sheets.length > 1 ? `sheet “${t.sheet}”` : ''].filter(Boolean).join(' · ')
-    : `${next.view.total.toLocaleString('en-US')} rows · exported dashboard`;
+  const table = next.table;
+  $('meta').textContent = table
+    ? [t('rows', table.rows.toLocaleString('en-US')), t('columns', table.columns), table.sheets.length > 1 ? t('sheetNamed', table.sheet) : ''].filter(Boolean).join(' · ')
+    : `${t('rows', next.view.total.toLocaleString('en-US'))} · ${t('exported')}`;
 }
 
 function show(next: Dashboard) {
+  closeSettings();
+  speak(next.spec.lang);
   dash = next;
   filters = { dates: null, cats: [] };
   request++;
+  edit(null);
+  $('charts').classList.remove('settled');
   $('drop').hidden = true;
   $<HTMLDialogElement>('ask').close();
   $('drop').classList.remove('asking');
   $('board').hidden = false;
   heading(next);
-  $('board').dir = next.spec.rtl ? 'rtl' : 'ltr';
-  $('count').textContent = String(next.assumptions.length);
+    $('count').textContent = String(next.assumptions.length);
   $('assumed').hidden = false;
   $('open').hidden = !backend.host;
   $('export').hidden = !backend.host;
@@ -470,6 +635,7 @@ function show(next: Dashboard) {
   view = next.view;
   buildKpis(next.view.kpis);
   buildCharts(next.view.charts);
+  buildChartTools();
   buildFilters(next.view);
   apply(next.view);
   $('insights').style.setProperty('--i', String(next.view.charts.length + 2));
@@ -483,6 +649,9 @@ function show(next: Dashboard) {
 function askFirst(next: Dashboard, seen = new Set<string>()) {
   request++;
   toggleDrawer(false);
+  edit(null);
+  closeSettings();
+  speak(next.spec.lang);
   // Asked again about the dashboard on screen, it stays behind the popup. A new file has none yet.
   if (dash !== next) {
     dash = null;
@@ -498,25 +667,25 @@ function askFirst(next: Dashboard, seen = new Set<string>()) {
     el(
       'fieldset',
       { style: `--i:${at}` },
-      el('legend', {}, english(q.text)),
-      el('p', {}, english(q.why)),
+      el('legend', {}, phrase(q.text)),
+      el('p', {}, phrase(q.why)),
       el(
         'div',
         { className: 'choices' },
         ...q.choices.map((c, n) => {
           const input = el('input', { type: 'radio', name: `question-${at}`, checked: c.guess });
           input.onchange = () => (picked[at] = n);
-          return el('label', {}, input, english(c.label), ...(c.guess ? [el('small', {}, q.answered ? 'last time' : 'my guess')] : []));
+          return el('label', {}, input, phrase(c.label), ...(c.guess ? [el('small', {}, t(q.answered ? 'lastTime' : 'myGuess'))] : []));
         }),
       ),
     ),
   );
-  const go = el('button', { type: 'submit', className: 'primary' }, 'Make my dashboard');
-  const cancel = el('button', { type: 'button', className: 'quiet' }, 'Cancel');
+  const go = el('button', { type: 'submit', className: 'primary' }, t('make'));
+  const cancel = el('button', { type: 'button', className: 'quiet' }, t('cancel'));
   cancel.onclick = stopAsking;
   const problem = el('p', { className: 'problem', role: 'alert', hidden: true });
-  const intro = questions.length ? 'My guesses are already chosen. Change what’s wrong, then continue.' : 'There is nothing to choose in this file.';
-  const form = el('form', {}, el('h2', {}, seen.size > questions.length ? 'One more thing' : 'Before I make your dashboard'), el('p', {}, intro), ...fields, problem, el('div', { className: 'end' }, cancel, go));
+  const intro = t(questions.length ? 'askIntro' : 'askNothing');
+  const form = el('form', {}, el('h2', {}, t(seen.size > questions.length ? 'askMore' : 'askTitle')), el('p', {}, intro), ...fields, problem, el('div', { className: 'end' }, cancel, go));
   form.onsubmit = async (e) => {
     e.preventDefault();
     go.disabled = true;
@@ -549,10 +718,11 @@ function stopAsking() {
   $<HTMLDialogElement>('ask').close();
   $('drop').classList.remove('asking');
   if (dash) return;
+  speak(resting);
   $('title').textContent = 'sheet-dash';
   document.title = 'sheet-dash';
   $('meta').textContent = '';
-  $('status').textContent = '';
+  status(null);
 }
 
 /** Adds one answer's corrections to the others. */
@@ -568,12 +738,11 @@ function merge(set: Options) {
 
 // ---------- what I assumed ----------
 
-const KINDS: [Kind, string][] = [
-  ['date', 'Date'], ['money', 'Money'], ['number', 'Number'], ['percent', 'Percentage'],
-  ['category', 'Category'], ['place', 'Place'], ['id', 'ID'], ['text', 'Free text'],
-];
-const AGGS: [Agg, string][] = [['sum', 'Sum it'], ['average', 'Average it']];
-const ORDERS: [DateOrder, string][] = [['dayfirst', 'Day first (3/4 is 3 April)'], ['monthfirst', 'Month first (3/4 is 4 March)']];
+const kinds = (): [Kind, string][] => (
+  [['date', 'date'], ['money', 'money'], ['number', 'number'], ['percent', 'percentage'], ['category', 'category'], ['place', 'place'], ['id', 'id'], ['text', 'freeText']] as [Kind, Word][]
+).map(([kind, word]) => [kind, t(word)]);
+const aggs = (): [Agg, string][] => [['sum', t('sumIt')], ['average', t('averageIt')]];
+const orders = (): [DateOrder, string][] => [['dayfirst', t('dayFirst')], ['monthfirst', t('monthFirst')]];
 
 function select<T extends string | number>(label: string, choices: [T, string][], current: T, onPick: (value: T) => void) {
   const node = el('select', {}, ...choices.map(([v, text]) => el('option', { value: String(v), selected: v === current }, text)));
@@ -601,58 +770,56 @@ function control(fix: Fix): HTMLElement {
   switch (fix.type) {
     case 'sheet':
       // Another sheet has other columns, so the other corrections start over.
-      return select('Sheet', fix.options.map((name, i): [number, string] => [i, name]), fix.current, (sheet) => void correct((o) => Object.assign(o, freshOptions(), { sheet })));
+      return select(t('sheet'), fix.options.map((name, i): [number, string] => [i, name]), fix.current, (sheet) => void correct((o) => Object.assign(o, freshOptions(), { sheet })));
     case 'header': {
       const input = el('input', { type: 'number', min: '0', value: String(fix.current) });
-      input.setAttribute('aria-label', 'Header row, 0 for none');
+      input.setAttribute('aria-label', t('headerRow'));
       input.onchange = () => void correct((o) => (o.headerRow = Math.max(0, Math.floor(Number(input.value) || 0))));
-      return el('label', { className: 'inline' }, 'Header row (0 for none)', input);
+      return el('label', { className: 'inline' }, t('headerRow'), input);
     }
     case 'totals': {
-      const button = el('button', { type: 'button' }, fix.keep ? 'Set total rows aside again' : 'These weren’t totals, count them');
+      const button = el('button', { type: 'button' }, t(fix.keep ? 'totalsAgain' : 'notTotals'));
       button.onclick = () => void correct((o) => (o.keepTotals = !fix.keep));
       return button;
     }
     case 'kind':
-      return select(`Type of ${fix.column}`, KINDS, fix.current, (k) => void correct((o) => (o.kinds[fix.column] = k)));
+      return select(t('typeOf', fix.column), kinds(), fix.current, (k) => void correct((o) => (o.kinds[fix.column] = k)));
     case 'agg':
-      return select(`Sum or average ${fix.column}`, AGGS, fix.current, (a) => void correct((o) => (o.aggs[fix.column] = a)));
+      return select(t('sumOrAverage', fix.column), aggs(), fix.current, (a) => void correct((o) => (o.aggs[fix.column] = a)));
     case 'dateOrder':
-      return select(`Date order in ${fix.column}`, ORDERS, fix.current, (d) => void correct((o) => (o.dateOrders[fix.column] = d)));
+      return select(t('dateOrderIn', fix.column), orders(), fix.current, (d) => void correct((o) => (o.dateOrders[fix.column] = d)));
   }
 }
 
 function buildDrawer() {
   if (!dash) return;
-  const close = el('button', { className: 'quiet', type: 'button' }, 'Close');
+  const close = el('button', { className: 'quiet', type: 'button' }, t('close'));
   close.onclick = () => toggleDrawer(false);
   const item = (a: Assumption) => el('li', {}, el('p', { dir: 'auto' }, a.text), ...(a.fix && backend.host ? [control(a.fix)] : []));
   const nodes: HTMLElement[] = [
-    el('div', { className: 'card-head' }, el('h2', {}, 'What I assumed'), close),
-    dash.assumptions.length ? el('ul', {}, ...dash.assumptions.map(item)) : el('p', {}, 'Nothing needed guessing.'),
+    el('div', { className: 'card-head' }, el('h2', {}, t('assumed')), close),
+    dash.assumptions.length ? el('ul', {}, ...dash.assumptions.map(item)) : el('p', {}, t('nothingGuessed')),
   ];
   if (backend.host) {
-    const again = el('button', { type: 'button' }, 'Ask me the questions again');
+    const again = el('button', { type: 'button' }, t('askAgain'));
     again.onclick = () => askFirst(dash!);
     nodes.push(el('div', { className: 'mine' }, again));
   }
   if (backend.host && JSON.stringify(options) !== JSON.stringify(freshOptions())) {
-    const forget = el('button', { type: 'button' }, 'Undo all my corrections');
+    const forget = el('button', { type: 'button' }, t('undoAll'));
     forget.onclick = () => void correct((o) => Object.assign(o, freshOptions()));
-    const text = dash.remembered
-      ? 'Your corrections are saved on this PC and used again for files with the same columns.'
-      : 'Your corrections couldn’t be saved, so they only last until you close this file.';
+    const text = t(dash.remembered ? 'saved' : 'notSaved');
     nodes.push(el('div', { className: 'mine', id: 'saved' }, el('p', {}, text), forget));
   }
   if (dash.columns && backend.host) {
-    nodes.push(el('h3', {}, 'Columns'));
+    nodes.push(el('h3', {}, t('columnsTitle')));
     nodes.push(
       el(
         'ul',
         {},
         ...dash.columns.map((c) => {
           const measure = c.kind === 'money' || c.kind === 'number';
-          const sure = c.confidence >= 0.9 ? 'Sure' : c.confidence >= 0.6 ? 'Fairly sure' : 'A guess';
+          const sure = t(c.confidence >= 0.9 ? 'sure' : c.confidence >= 0.6 ? 'fairlySure' : 'guess');
           return el(
             'li',
             {},
@@ -664,7 +831,7 @@ function buildDrawer() {
               ...(measure ? [control({ type: 'agg', column: c.name, current: c.agg })] : []),
             ),
             el('small', { dir: 'auto' }, `${sure}: ${c.reasons.join('; ')}.`),
-            ...(measure ? [el('small', { dir: 'auto' }, `${c.aggSure ? 'Sure' : 'A guess'}: ${c.agg === 'sum' ? 'added up' : 'averaged'}, because ${c.aggReason}.`)] : []),
+            ...(measure ? [el('small', { dir: 'auto' }, `${t(c.aggSure ? 'sure' : 'guess')}: ${t(c.agg === 'sum' ? 'addedUp' : 'averaged', c.aggReason)}.`)] : []),
           );
         }),
       ),
@@ -674,10 +841,7 @@ function buildDrawer() {
 }
 
 function toggleDrawer(open: boolean) {
-  if (open) {
-    themePanel(false);
-    buildDrawer();
-  }
+  if (open) buildDrawer();
   $('drawer').hidden = !open;
   $('assumed').ariaExpanded = String(open);
 }
@@ -696,17 +860,20 @@ async function load(path: string) {
   notice('');
   $('error').hidden = true;
   toggleDrawer(false);
+  edit(null);
   const name = path.split(/[\\/]/).pop() ?? path;
   const where = dash ? $('busy') : $('reading');
-  where.innerHTML = progress('Reading…');
-  where.querySelector('span')!.textContent = `Reading ${name}…`;
+  closeSettings();
+  where.innerHTML = progress('');
+  where.querySelector('span')!.textContent = t('reading', name);
   where.hidden = false;
   $('choose').hidden = true;
   try {
     const next = await backend.host!.load(path);
     if (mine !== request) return;
     options = next.options ?? freshOptions();
-    $('status').textContent = next.remembered ? 'Your answers from last time are already chosen.' : '';
+    speak(next.spec.lang);
+    status(next.remembered ? 'lastAnswers' : null);
     askFirst(next);
   } catch (e) {
     if (mine !== request) return;
@@ -726,60 +893,190 @@ async function pick() {
   if (path) await load(path);
 }
 
-function exportDashboard() {
-  const dialog = $<HTMLDialogElement>('warn');
-  const columns = dash?.exportColumns ?? [];
-  $('warn-text').textContent =
-    `The file holds every row of these columns: ${columns.join(', ')}. Anyone you give it to can read them. ` +
-    'It works offline and opens with no filters applied.';
-  dialog.returnValue = 'no';
-  dialog.onclose = async () => {
-    if (dialog.returnValue !== 'yes') return;
-    try {
-      const path = await backend.host!.save();
-      if (path) $('status').textContent = `Saved ${path}`;
-    } catch (e) {
-      notice(String(e));
-    }
-  };
-  dialog.showModal();
+// ---------- export ----------
+
+/** The width pictures are taken at, whatever the size of the window. */
+const PICTURE_WIDTH = 1280;
+let capturing = false;
+
+const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+/** The theme's page colour, as numbers for the PDF. */
+function paperColour(): [number, number, number] {
+  const [r = 255, g = 255, b = 255] = (getComputedStyle(document.body).backgroundColor.match(/\d+/g) ?? []).map(Number);
+  return [r, g, b];
+}
+
+/** The charts are canvases, so they are made again to be as sharp as the page now is. */
+function redrawAll() {
+  cards.forEach((c) => {
+    c.chart?.dispose();
+    c.chart = null;
+  });
+  drawCharts(true);
+}
+
+/** Where each part of the dashboard is, for the pictures. */
+function parts(format: Format): [number, number, number, number][] {
+  const width = document.documentElement.clientWidth;
+  const box = (node: Element) => node.getBoundingClientRect();
+  const whole: [number, number, number, number] = [0, 0, width, Math.ceil(box($('board')).bottom)];
+  if (format === 'png' || format === 'jpg') return [whole];
+  const head: [number, number, number, number] = [0, 0, width, Math.ceil(box($('kpis')).bottom + 7)];
+  const blocks = [...cards.map((c) => c.node), $('insights')];
+  if (format === 'pptx') {
+    return [head, ...blocks.map((node): [number, number, number, number] => {
+      const r = box(node);
+      return [r.x, r.y, r.width, r.height];
+    })];
+  }
+  // A PDF keeps cards that sit side by side together.
+  const rows = new Map<number, number>();
+  for (const node of blocks) {
+    const r = box(node);
+    const top = Math.round(r.top);
+    rows.set(top, Math.max(rows.get(top) ?? 0, Math.ceil(r.height)));
+  }
+  return [head, ...[...rows].map(([top, height]): [number, number, number, number] => [0, top - 6, width, height + 12])];
+}
+
+/** Lays the dashboard out for pictures, has Rust take them, and puts the window back. */
+async function pictured(job: Job, choice: Choice): Promise<string> {
+  const host = backend.host!;
+  const at = $('main').scrollTop;
+  edit(null);
+  toggleDrawer(false);
+  document.querySelectorAll<HTMLDetailsElement>('details.pick[open]').forEach((d) => (d.open = false));
+  capturing = true;
+  document.body.classList.add('capture');
+  document.body.classList.toggle('unfiltered', !filters.dates && !filters.cats.length);
+  try {
+    await host.emulate([PICTURE_WIDTH, 900, choice.scale]);
+    await pause(250);
+    redrawAll();
+    const height = Math.ceil(document.body.scrollHeight);
+    await host.emulate([PICTURE_WIDTH, height, choice.scale]);
+    await pause(150);
+    cards.forEach((c) => c.chart?.resize());
+    await pause(350);
+    return await host.writeExport({ ...job, parts: parts(choice.format) });
+  } finally {
+    capturing = false;
+    document.body.classList.remove('capture', 'unfiltered');
+    await host.emulate(null);
+    await pause(150);
+    redrawAll();
+    $('main').scrollTop = at;
+  }
+}
+
+async function runExport(choice: Choice) {
+  const host = backend.host!;
+  try {
+    if (!(await host.chooseExport(choice.format))) return;
+    status('saving');
+    const job: Job = { parts: [], paper: choice.paper, background: paperColour(), filters, colours: charts.readTheme().series };
+    const data = choice.format === 'html' || choice.format === 'xlsx';
+    const path = data ? await host.writeExport(job) : await pictured(job, choice);
+    notice('');
+    status('savedTo', path);
+  } catch (e) {
+    status(null);
+    notice(String(e));
+  }
+}
+
+// ---------- settings ----------
+
+function closeSettings() {
+  if ($('settings').hidden) return;
+  showThemes(false);
+  $('settings').hidden = true;
+  $('gear').ariaExpanded = 'false';
+  // Back to whichever was there.
+  $('board').hidden = !dash;
+  $('drop').hidden = Boolean(dash);
+  if (dash) drawCharts(true);
+}
+
+/** A new language: the fixed words, then the dashboard's own, which Rust writes again. */
+async function relabel(settings: Settings) {
+  resting = settings.lang;
+  notice('');
+  $('error').hidden = true;
+  if (!dash) {
+    speak(resting);
+    await reloadThemes();
+    return;
+  }
+  const kept = filters;
+  const next = await backend.host!.refix(options);
+  speak(next.spec.lang);
+  await reloadThemes();
+  dash = next;
+  view = next.view;
+  filters = kept;
+  heading(next);
+  $('count').textContent = String(next.assumptions.length);
+  buildKpis(next.view.kpis);
+  buildCharts(next.view.charts);
+  buildChartTools();
+  buildFilters(next.view);
+  apply(next.view);
+  if (kept.dates || kept.cats.length) await refresh();
+}
+
+const page = (): Page => ({
+  host: backend.host!,
+  version: pkg.version,
+  mode,
+  setMode,
+  still,
+  setStill,
+  relabel,
+  close: closeSettings,
+  notice,
+});
+
+function openSettings() {
+  toggleDrawer(false);
+  edit(null);
+  $('board').hidden = true;
+  $('drop').hidden = true;
+  $('settings').hidden = false;
+  $('gear').ariaExpanded = 'true';
+  $('main').scrollTop = 0;
+  void showSettings(page());
 }
 
 // ---------- start ----------
 
-$('theme').onclick = () => {
-  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-  try {
-    localStorage.setItem('theme', next);
-  } catch {
-    // A file opened from disk may not allow storage; the choice just isn't remembered.
-  }
-  setTheme(next);
-};
-darkSystem.addEventListener('change', () => {
-  if (!storedTheme()) setTheme(systemTheme());
-});
+$('theme').onclick = () => setMode(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+darkSystem.addEventListener('change', applyMode);
 reducedMotion.addEventListener('change', () => drawCharts(true));
-setTheme((storedTheme() as 'light' | 'dark' | null) ?? systemTheme());
+document.documentElement.toggleAttribute('data-still', stored('motion') === 'off');
+speak(systemLanguage());
+applyMode();
 
 $('ask').addEventListener('cancel', (e) => {
   e.preventDefault();
   stopAsking();
 });
-$('assumed').onclick = () => toggleDrawer(Boolean($('drawer').hidden));
+$('assumed').onclick = () => {
+  edit(null);
+  toggleDrawer(Boolean($('drawer').hidden));
+};
 $('open').onclick = () => void pick();
 $('choose').onclick = () => void pick();
-$('export').onclick = exportDashboard;
+$('export').onclick = () => askExport($<HTMLDialogElement>('export-window'), dash?.exportColumns ?? [], (choice) => void runExport(choice));
 $('notice').onclick = () => notice('');
-$('themes').onclick = () => {
-  toggleDrawer(false);
-  themePanel(Boolean($('themes-panel').hidden));
-};
+$('gear').onclick = () => ($('settings').hidden ? openSettings() : closeSettings());
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     toggleDrawer(false);
-    themePanel(false);
+    edit(null);
+    closeSettings();
     document.querySelectorAll<HTMLDetailsElement>('details.pick[open]').forEach((d) => (d.open = false));
   }
   if (e.ctrlKey && e.key.toLowerCase() === 'o' && backend.host) {
@@ -795,23 +1092,25 @@ document.addEventListener('pointerdown', (e) => {
   // A click anywhere else closes a side panel. Its own button is left to toggle it.
   const outside = (panel: string, button: string) => !$(panel).hidden && !$(panel).contains(target) && !$(button).contains(target);
   if (outside('drawer', 'assumed')) toggleDrawer(false);
-  if (outside('themes-panel', 'themes')) themePanel(false);
+  // The buttons that open the chart panel look after it themselves.
+  if (!$('editor').hidden && !$('editor').contains(target) && !(target as Element).closest?.('.edit-chart')) edit(null);
 });
 
 async function start() {
   if (embedded) {
     const made = await exportBackend(embedded.textContent ?? '', document.getElementById('wasm')?.textContent?.trim() ?? '');
     backend = made.backend;
-    // The saved file keeps the colours it was exported with.
+    // The saved file keeps the colours and the language it was exported with.
     setupThemes({ fixed: made.theme, redraw: () => drawCharts(true), notice });
+    $('theme').hidden = false;
     show(made.dashboard);
     return;
   }
   backend = appBackend();
+  resting = (await backend.host!.settings()).lang;
+  speak(resting);
   setupThemes({ host: backend.host, redraw: () => drawCharts(true), notice });
-  $('themes').hidden = false;
-  $('ai').hidden = false;
-  $('ai').onclick = () => void aiDialog();
+  $('gear').hidden = false;
   $('drop').hidden = false;
   backend.host!.onDrag((over, path) => {
     document.body.classList.toggle('dragging', over);
