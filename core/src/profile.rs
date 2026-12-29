@@ -3,6 +3,7 @@
 use crate::analyze::{Assumption, Fix, Options};
 use crate::dates;
 use crate::fmt;
+use crate::lang::{self, count_ar, ltr, Lang, CELL, ROW};
 use crate::model::*;
 use crate::parse::{self, DateOrder, Decimal};
 use crate::read::{Cell, Sheet, Unit as CellUnit};
@@ -153,7 +154,7 @@ fn word(cell: &Cell) -> Option<String> {
         Cell::Text(s) => s.split_whitespace().collect::<Vec<_>>().join(" "),
         Cell::Num(v, CellUnit::Percent) => format!("{}%", fmt::number(v * 100.0)),
         Cell::Num(v, _) => v.to_string(),
-        Cell::Date(d) => dates::label(*d, Step::Day),
+        Cell::Date(d) => dates::label(*d, Step::Day, Lang::En),
         Cell::Bool(b) => if *b { "Yes" } else { "No" }.to_string(),
     };
     (!s.is_empty() && !BLANKS.iter().any(|b| s.eq_ignore_ascii_case(b))).then_some(s)
@@ -273,73 +274,77 @@ fn adding(name: &Name, money_marks: bool) -> Adding {
     average("its header doesn't say what it measures", false)
 }
 
-fn guess(name: &Name, s: &Stats) -> Guess {
+fn guess(name: &Name, s: &Stats, lang: Lang) -> Guess {
     let n = s.n.max(1) as f64;
     let done = |kind, share: f64, header: bool, reason: String| Guess {
         kind,
         confidence: (share * if header { 1.0 } else { 0.8 }).clamp(0.0, 1.0),
         reasons: vec![reason],
     };
-    let of = |count: usize, what: &str| format!("{count} of {} values are {what}", s.n);
+    let of = |count: usize, dates: bool| match lang {
+        Lang::En => format!("{count} of {} values are {}", s.n, if dates { "dates" } else { "numbers" }),
+        Lang::Ar => format!("{} من {} من القيم {}", ltr(count), ltr(s.n), if dates { "تواريخ" } else { "أرقام" }),
+    };
+    let say = |en: &str, ar: &str| lang.pick(en, ar).to_string();
     if s.n == 0 {
-        return done(Kind::Text, 0.0, false, "it has no values".into());
+        return done(Kind::Text, 0.0, false, say("it has no values", "لا يحتوي على أي قيم"));
     }
     let (date_share, number_share) = (s.dates as f64 / n, s.numbers as f64 / n);
     let whole = s.numbers > 0 && s.integers == s.numbers;
     let distinct = s.distinct.len();
 
     if date_share >= 0.8 {
-        return done(Kind::Date, date_share, name.has(DATE), of(s.dates, "dates"));
+        return done(Kind::Date, date_share, name.has(DATE), of(s.dates, true));
     }
     if number_share >= 0.9 && whole && s.min >= 1900.0 && s.max <= 2100.0 && name.has(YEAR) {
-        return done(Kind::Date, number_share, true, "it holds years".into());
+        return done(Kind::Date, number_share, true, say("it holds years", "يحتوي على سنوات"));
     }
     // Serial numbers that lost their date format.
     if number_share >= 0.9 && s.min >= 20_000.0 && s.max <= 70_000.0 && name.has(DATE) && !name.counts_things() {
-        return done(Kind::Date, number_share, true, "its numbers are Excel dates".into());
+        return done(Kind::Date, number_share, true, say("its numbers are Excel dates", "أرقامه تواريخ محفوظة بصيغة Excel"));
     }
     if s.bools as f64 / n >= 0.8 {
-        return done(Kind::Category, s.bools as f64 / n, false, "it holds yes or no".into());
+        return done(Kind::Category, s.bools as f64 / n, false, say("it holds yes or no", "يحتوي على نعم أو لا"));
     }
 
     if number_share >= 0.8 {
-        let numbers = of(s.numbers, "numbers");
+        let numbers = of(s.numbers, false);
         let money_marks = s.currencies.values().sum::<usize>() * 2 > s.numbers;
         let percent = s.percent_marks * 2 > s.numbers || name.lower.contains('%') || name.has(PERCENT);
         let price = name.has(PRICE);
         if percent {
-            return done(Kind::Percent, number_share, true, "it holds percentages, which are never added up".into());
+            return done(Kind::Percent, number_share, true, say("it holds percentages, which are never added up", "يحتوي على نسب مئوية، وهي لا تُجمع أبدًا"));
         }
         if !money_marks {
             if name.has(PHONE) && whole {
-                return done(Kind::Id, number_share, true, "the header says phone number".into());
+                return done(Kind::Id, number_share, true, say("the header says phone number", "العنوان يقول إنه رقم هاتف"));
             }
             if name.is_identifier() && whole && !price && !name.for_one() && !name.has(MONEY) {
-                return done(Kind::Id, number_share, true, "the header says it is an ID".into());
+                return done(Kind::Id, number_share, true, say("the header says it is an ID", "العنوان يقول إنه رقم تعريف"));
             }
             if s.code_like * 10 > s.numbers * 3 {
-                return done(Kind::Id, number_share, false, "it has leading zeros or very long numbers".into());
+                return done(Kind::Id, number_share, false, say("it has leading zeros or very long numbers", "فيه أصفار في البداية أو أرقام طويلة جدًا"));
             }
             if name.has(GROUP_NUMBER) && whole && distinct <= 12 && s.max <= 20.0 {
-                return done(Kind::Category, number_share, true, "a few small numbers that name groups".into());
+                return done(Kind::Category, number_share, true, say("a few small numbers that name groups", "أرقام صغيرة قليلة تسمّي مجموعات"));
             }
             // 1, 2, 3 … under no header is a row number.
             let row_number = whole && s.numbers >= 10 && distinct == s.numbers && s.max - s.min == (s.numbers - 1) as f64 && s.min <= 1.0;
             if row_number && !name.has(MONEY) && !name.has(COUNT) && !name.has(AVERAGED) {
-                return done(Kind::Id, number_share, false, "it counts 1, 2, 3 …".into());
+                return done(Kind::Id, number_share, false, say("it counts 1, 2, 3 …", "يَعُدّ 1، 2، 3 …"));
             }
         }
         if money_marks {
-            return done(Kind::Money, number_share, true, "its values carry a currency".into());
+            return done(Kind::Money, number_share, true, say("its values carry a currency", "قيمه مكتوبة مع عملة"));
         }
         if price || name.has(MONEY) {
-            return done(Kind::Money, number_share, true, "the header says it is money".into());
+            return done(Kind::Money, number_share, true, say("the header says it is money", "العنوان يقول إنه مبلغ مالي"));
         }
         if name.counts_things() || name.has(COUNT) || name.has(AVERAGED) {
-            return done(Kind::Number, number_share, true, "the header says what it measures".into());
+            return done(Kind::Number, number_share, true, say("the header says what it measures", "العنوان يوضح ما يقيسه"));
         }
         if name.has(TOTAL) || name.has(WEAK_MONEY) {
-            return done(Kind::Money, number_share, false, "the header suggests money".into());
+            return done(Kind::Money, number_share, false, say("the header suggests money", "العنوان يوحي بأنه مبلغ مالي"));
         }
         return done(Kind::Number, number_share, false, numbers);
     }
@@ -348,29 +353,29 @@ fn guess(name: &Name, s: &Stats) -> Guess {
     let unique = distinct as f64 / n;
     let length = s.text_chars as f64 / n;
     if name.has(PHONE) {
-        return done(Kind::Id, 1.0, true, "the header says phone number".into());
+        return done(Kind::Id, 1.0, true, say("the header says phone number", "العنوان يقول إنه رقم هاتف"));
     }
     if name.is_identifier() && unique > 0.5 {
-        return done(Kind::Id, unique, true, "the header says it is an ID".into());
+        return done(Kind::Id, unique, true, say("the header says it is an ID", "العنوان يقول إنه رقم تعريف"));
     }
     if length > 60.0 {
-        return done(Kind::Text, 0.9, false, "long free text".into());
+        return done(Kind::Text, 0.9, false, say("long free text", "نص حر طويل"));
     }
     if unique > 0.9 && s.n >= 20 {
         let code = share(s.with_digits) > 0.8 && share(s.spaced) < 0.2;
         return if code {
-            done(Kind::Id, unique, false, "nearly every value is a different code".into())
+            done(Kind::Id, unique, false, say("nearly every value is a different code", "كل قيمة تقريبًا رمز مختلف"))
         } else {
-            done(Kind::Text, unique, false, "nearly every value is different".into())
+            done(Kind::Text, unique, false, say("nearly every value is different", "كل قيمة تقريبًا مختلفة"))
         };
     }
     if name.has(PLACE) {
-        return done(Kind::Place, 0.95, true, "the header says it is a place".into());
+        return done(Kind::Place, 0.95, true, say("the header says it is a place", "العنوان يقول إنه مكان"));
     }
     if distinct <= 50 || distinct * 2 <= s.n {
-        return done(Kind::Category, 1.0 - unique * 0.5, false, format!("{distinct} different values that repeat"));
+        return done(Kind::Category, 1.0 - unique * 0.5, false, lang.pick(format!("{distinct} different values that repeat"), format!("قيم مختلفة تتكرر، عددها {}", ltr(distinct))));
     }
-    done(Kind::Text, unique, false, "too many different values to group".into())
+    done(Kind::Text, unique, false, say("too many different values to group", "القيم المختلفة أكثر من أن تُجمَّع"))
 }
 
 /// Picks day-first or month-first for the two-number dates of a column, and says whether it was a guess.
@@ -450,25 +455,25 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-pub(crate) fn profile(sheet: &Sheet, table: &Table, options: &Options, out: &mut Vec<Assumption>) -> Vec<Profile> {
+pub(crate) fn profile(sheet: &Sheet, table: &Table, options: &Options, lang: Lang, out: &mut Vec<Assumption>) -> Vec<Profile> {
     let mut profiles: Vec<Profile> = table
         .cols
         .iter()
         .zip(&table.names)
         .map(|(&col, name)| {
             let cells: Vec<&Cell> = table.rows.iter().map(|&r| sheet.cell(r, col)).collect();
-            column(name, &cells, options, out)
+            column(name, &cells, options, lang, out)
         })
         .collect();
-    separate_currency(&mut profiles, options, out);
-    settle(&mut profiles, out);
+    separate_currency(&mut profiles, options, lang, out);
+    settle(&mut profiles, lang, out);
     profiles
 }
 
 const CHOSEN: &str = "you chose this";
 
 /// Second thoughts on adding up, now that the whole sheet is known, and the list of doubtful ones.
-fn settle(profiles: &mut [Profile], out: &mut Vec<Assumption>) {
+fn settle(profiles: &mut [Profile], lang: Lang, out: &mut Vec<Assumption>) {
     let dated = profiles.iter().any(|p| {
         let mut days = p.column.dates().iter().filter(|&&d| d != NO_DATE);
         days.next().is_some_and(|first| days.any(|d| d != first))
@@ -495,18 +500,29 @@ fn settle(profiles: &mut [Profile], out: &mut Vec<Assumption>) {
             }
             p.column.agg = a.agg;
         }
-        let (did, not) = if p.column.agg == Agg::Sum { ("added up", "averaged") } else { ("averaged", "added up") };
+        let added = p.column.agg == Agg::Sum;
         if !p.adding.sure {
+            let (name, why) = (fmt::isolate(&p.column.name), lang::why(lang, p.adding.why));
+            let text = match lang {
+                Lang::En => {
+                    let (did, not) = if added { ("added up", "averaged") } else { ("averaged", "added up") };
+                    format!("{name} is {did}, not {not}, because {why}.")
+                }
+                Lang::Ar => {
+                    let did = if added { "تُجمع قيمه ولا يُحسب متوسطها" } else { "يُحسب متوسط قيمه ولا تُجمع" };
+                    format!("{name}: {did}، لأن {why}.")
+                }
+            };
             out.push(Assumption::new(
                 format!("agg:{}", p.column.name),
-                format!("{} is {did}, not {not}, because {}.", fmt::isolate(&p.column.name), p.adding.why),
+                text,
                 Some(Fix::Agg { column: p.column.name.clone(), current: p.column.agg }),
             ));
         }
     }
 }
 
-fn column(name: &str, cells: &[&Cell], options: &Options, out: &mut Vec<Assumption>) -> Profile {
+fn column(name: &str, cells: &[&Cell], options: &Options, lang: Lang, out: &mut Vec<Assumption>) -> Profile {
     let decimal = parse::decimal_style(cells.iter().filter_map(|c| match c {
         Cell::Text(s) => Some(s.as_str()),
         _ => None,
@@ -514,11 +530,11 @@ fn column(name: &str, cells: &[&Cell], options: &Options, out: &mut Vec<Assumpti
     let reads: Vec<Option<Read>> = cells.iter().map(|c| read_cell(c, decimal)).collect();
     let header = Name::new(name);
     let s = stats(cells, &reads);
-    let mut g = guess(&header, &s);
+    let mut g = guess(&header, &s, lang);
     if let Some(&kind) = options.kinds.get(name) {
         g.kind = kind;
         g.confidence = 1.0;
-        g.reasons = vec!["you chose this type".into()];
+        g.reasons = vec![lang.pick("you chose this type", "أنت اخترت هذا النوع").into()];
     }
     let how = match g.kind {
         Kind::Percent => Adding { agg: Agg::Average, why: "percentages don't add up", sure: true },
@@ -581,10 +597,14 @@ fn column(name: &str, cells: &[&Cell], options: &Options, out: &mut Vec<Assumpti
                 .collect();
             p.column.data = Values::Date(days);
             if ambiguous && numeric {
-                let how = if order == DateOrder::DayFirst { "day/month/year" } else { "month/day/year" };
+                let day_first = order == DateOrder::DayFirst;
+                let text = match lang {
+                    Lang::En => format!("Dates in {shown} were read as {}.", if day_first { "day/month/year" } else { "month/day/year" }),
+                    Lang::Ar => format!("قُرئت تواريخ {shown} بصيغة {}.", if day_first { "يوم/شهر/سنة" } else { "شهر/يوم/سنة" }),
+                };
                 out.push(Assumption::new(
                     id("date"),
-                    format!("Dates in {shown} were read as {how}."),
+                    text,
                     Some(Fix::DateOrder { column: name.to_string(), current: order }),
                 ));
             }
@@ -621,31 +641,30 @@ fn column(name: &str, cells: &[&Cell], options: &Options, out: &mut Vec<Assumpti
                 let others: Vec<&str> = s.currencies.keys().copied().filter(|&c| Some(c) != currency).collect();
                 let mut others = others;
                 others.sort_unstable();
-                out.push(Assumption::new(
-                    id("currency"),
-                    format!(
-                        "{shown} mixes currencies. Only {} is counted; {} in {} {} left out.",
-                        currency.unwrap_or(""),
-                        plural(left_out, "row", "rows"),
-                        others.join(", "),
-                        if left_out == 1 { "is" } else { "are" }
-                    ),
-                    None,
-                ));
+                let (main, others) = (currency.unwrap_or(""), others.join(", "));
+                let text = match lang {
+                    Lang::En => format!("{shown} mixes currencies. Only {main} is counted; {} in {others} {} left out.", plural(left_out, "row", "rows"), if left_out == 1 { "is" } else { "are" }),
+                    Lang::Ar => format!("{shown} يخلط بين العملات. يُحتسب {} فقط، واستُبعد {} بعملة {}.", ltr(main), count_ar(left_out, &ROW), ltr(&others)),
+                };
+                out.push(Assumption::new(id("currency"), text, None));
             }
             if unmarked_fractions {
-                out.push(Assumption::new(id("fraction"), format!("{shown} holds fractions such as 0.25, shown as 25%."), kind_fix(g.kind)));
+                let text = match lang {
+                    Lang::En => format!("{shown} holds fractions such as 0.25, shown as 25%."),
+                    Lang::Ar => format!("{shown} يحتوي على كسور مثل {}، وتظهر كنسبة {}.", ltr("0.25"), ltr("25%")),
+                };
+                out.push(Assumption::new(id("fraction"), text, kind_fix(g.kind)));
             }
         }
         Kind::Category | Kind::Place | Kind::Id => {
             let (words, codes, merged) = category(cells);
             p.column.data = Values::Cat { words, codes };
             if merged > 0 && g.kind != Kind::Id {
-                out.push(Assumption::new(
-                    id("spelling"),
-                    format!("In {shown}, spellings that differ only in capitals or spaces count as one ({} merged).", merged),
-                    None,
-                ));
+                let text = match lang {
+                    Lang::En => format!("In {shown}, spellings that differ only in capitals or spaces count as one ({merged} merged)."),
+                    Lang::Ar => format!("في {shown}، الكتابات التي تختلف في حالة الأحرف أو المسافات فقط تُعدّ قيمة واحدة (دُمج منها {}).", ltr(merged)),
+                };
+                out.push(Assumption::new(id("spelling"), text, None));
             }
         }
         Kind::Text => {}
@@ -653,38 +672,46 @@ fn column(name: &str, cells: &[&Cell], options: &Options, out: &mut Vec<Assumpti
 
     if junk_count > 0 {
         let examples = junk.iter().filter(|j| !j.is_empty()).map(|j| format!("\"{}\"", j.chars().take(30).collect::<String>())).collect::<Vec<_>>().join(", ");
-        let what = match g.kind {
-            Kind::Date => "a date",
-            _ => "a number",
+        let dates = g.kind == Kind::Date;
+        let text = match lang {
+            Lang::En => {
+                let what = if dates { "a date" } else { "a number" };
+                let left = if junk_count == 1 { "was" } else { "were" };
+                format!("{} in {shown} couldn't be read as {what} and {left} left out: {examples}.", plural(junk_count, "cell", "cells"))
+            }
+            Lang::Ar => {
+                let what = if dates { "تاريخ" } else { "رقم" };
+                format!("في {shown}: تعذّرت قراءة {} على أنها {what}، فاستُبعدت: {examples}.", count_ar(junk_count, &CELL))
+            }
         };
-        let left = if junk_count == 1 { "was" } else { "were" };
-        out.push(Assumption::new(
-            id("junk"),
-            format!("{} in {shown} couldn't be read as {what} and {left} left out: {examples}.", plural(junk_count, "cell", "cells")),
-            kind_fix(g.kind),
-        ));
+        out.push(Assumption::new(id("junk"), text, kind_fix(g.kind)));
     }
     if g.confidence < 0.6 && g.kind != Kind::Text && junk_count == 0 {
-        out.push(Assumption::new(id("kind"), format!("{shown} was taken to be {}.", kind_words(g.kind)), kind_fix(g.kind)));
+        let text = match lang {
+            Lang::En => format!("{shown} was taken to be {}.", kind_words(g.kind, lang)),
+            Lang::Ar => format!("اعتُبر العمود {shown} من نوع «{}».", kind_words(g.kind, lang)),
+        };
+        out.push(Assumption::new(id("kind"), text, kind_fix(g.kind)));
     }
     p
 }
 
-fn kind_words(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Date => "a date",
-        Kind::Money => "money",
-        Kind::Number => "a number",
-        Kind::Percent => "a percentage",
-        Kind::Category => "a category",
-        Kind::Place => "a place",
-        Kind::Id => "an ID",
-        Kind::Text => "free text",
-    }
+fn kind_words(kind: Kind, lang: Lang) -> &'static str {
+    let (en, ar) = match kind {
+        Kind::Date => ("a date", "تاريخ"),
+        Kind::Money => ("money", "مبلغ مالي"),
+        Kind::Number => ("a number", "رقم"),
+        Kind::Percent => ("a percentage", "نسبة مئوية"),
+        Kind::Category => ("a category", "فئة"),
+        Kind::Place => ("a place", "مكان"),
+        Kind::Id => ("an ID", "رقم تعريف"),
+        Kind::Text => ("free text", "نص حر"),
+    };
+    lang.pick(en, ar)
 }
 
 /// A "Currency" column says what each row's money is in.
-fn separate_currency(profiles: &mut [Profile], options: &Options, out: &mut Vec<Assumption>) {
+fn separate_currency(profiles: &mut [Profile], options: &Options, lang: Lang, out: &mut Vec<Assumption>) {
     let found = profiles.iter().enumerate().find_map(|(i, p)| {
         let (words, codes) = p.column.cats();
         let named = Name::new(&p.column.name).has(CURRENCY);
@@ -720,19 +747,19 @@ fn separate_currency(profiles: &mut [Profile], options: &Options, out: &mut Vec<
     // Filtering to a currency that no total counts would show nothing.
     if left_out > 0 && !touched.is_empty() && !options.kinds.contains_key(&profiles[source].column.name) {
         profiles[source].column.kind = Kind::Text;
-        profiles[source].reasons = vec!["it names each row's currency".into()];
+        profiles[source].reasons = vec![lang.pick("it names each row's currency", "يحدد عملة كل صف").into()];
     }
     if left_out > 0 && !touched.is_empty() {
-        out.push(Assumption::new(
-            "currency-column".into(),
-            format!(
+        let text = match lang {
+            Lang::En => format!(
                 "{source_name} mixes currencies. {} only {main}; {} in other currencies {} left out.",
                 format!("{} {}", touched.join(" and "), if touched.len() == 1 { "counts" } else { "count" }),
                 plural(left_out, "row", "rows"),
                 if left_out == 1 { "is" } else { "are" }
             ),
-            None,
-        ));
+            Lang::Ar => format!("{source_name} يخلط بين العملات. تُحتسب في {} عملة {} فقط، واستُبعد {} بعملات أخرى.", touched.join(" و"), ltr(&main), count_ar(left_out, &ROW)),
+        };
+        out.push(Assumption::new("currency-column".into(), text, None));
     }
 }
 
@@ -743,7 +770,7 @@ mod tests {
     fn kind_of(name: &str, values: &[&str]) -> (Kind, Agg) {
         let cells: Vec<Cell> = values.iter().map(|v| if v.is_empty() { Cell::Empty } else { Cell::Text(v.to_string()) }).collect();
         let refs: Vec<&Cell> = cells.iter().collect();
-        let p = column(name, &refs, &Options::default(), &mut Vec::new());
+        let p = column(name, &refs, &Options::default(), Lang::En, &mut Vec::new());
         (p.column.kind, p.column.agg)
     }
 

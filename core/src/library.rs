@@ -1,5 +1,6 @@
 //! Where saved themes and the chosen one are kept, so the app and the MCP server see the same ones.
 
+use crate::lang::LangChoice;
 use crate::theme::{self, Resolved, Theme};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,20 +72,36 @@ pub fn delete(home: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `settings.json`. A missing or damaged file is the same as no settings.
+fn settings(home: &Path) -> serde_json::Map<String, serde_json::Value> {
+    fs::read_to_string(home.join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Changes one setting and keeps the others.
+fn set(home: &Path, key: &str, value: serde_json::Value) -> Result<(), String> {
+    let mut all = settings(home);
+    all.insert(key.into(), value);
+    let json = serde_json::Value::Object(all).to_string();
+    fs::create_dir_all(home).and_then(|()| fs::write(home.join("settings.json"), json)).map_err(|e| format!("Couldn't save the setting: {e}"))
+}
+
+pub fn language(home: &Path) -> LangChoice {
+    settings(home).remove("language").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
+pub fn set_language(home: &Path, choice: LangChoice) -> Result<(), String> {
+    set(home, "language", serde_json::json!(choice))
+}
+
 fn current_id(home: &Path) -> String {
-    fs::read_to_string(home.join("settings.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("theme")?.as_str().map(str::to_string))
-        .unwrap_or_else(|| theme::DEFAULT_ID.to_string())
+    settings(home).get("theme").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| theme::DEFAULT_ID.to_string())
 }
 
 pub fn set_current(home: &Path, id: &str) -> Result<(), String> {
     if !list(home).iter().any(|t| t.id == id) {
         return Err(format!("There is no theme called \"{id}\"."));
     }
-    let json = serde_json::json!({ "theme": id }).to_string();
-    fs::create_dir_all(home).and_then(|()| fs::write(home.join("settings.json"), json)).map_err(|e| format!("Couldn't save the setting: {e}"))
+    set(home, "theme", serde_json::json!(id))
 }
 
 /// The chosen theme, or the default when the chosen one has gone.
@@ -117,8 +134,10 @@ mod tests {
         assert!(delete(&home, "petrol").is_err());
         assert!(delete(&home, "../settings").is_err());
         assert!(set_current(&home, "nope").is_err());
+        set_language(&home, LangChoice::Ar).unwrap();
         delete(&home, "mine").unwrap();
         assert_eq!(current(&home).id, "petrol");
+        assert_eq!(language(&home), LangChoice::Ar, "changing the theme keeps the language");
         fs::remove_dir_all(&home).unwrap();
     }
 }

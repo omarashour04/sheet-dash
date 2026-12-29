@@ -1,5 +1,6 @@
 //! The compact data, the dashboard's plan (`Spec`) and what one query returns (`View`).
 
+use crate::lang::Lang;
 use serde::{Deserialize, Serialize};
 
 /// Shown for empty category cells. Counts in charts, never in insights.
@@ -131,9 +132,34 @@ pub enum ChartKind {
     Compare,
 }
 
+/// How bars and slices are ordered.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Sort {
+    #[default]
+    Largest,
+    Smallest,
+    Name,
+}
+
+/// The ways a chart can be drawn. Which of them make sense depends on what it shows.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    Columns,
+    Bars,
+    Line,
+    Area,
+    Donut,
+    Pie,
+    Dots,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Chart {
     pub kind: ChartKind,
+    /// The user's own title. Empty means one is written from what the chart shows.
+    #[serde(default)]
     pub title: String,
     /// The dimension: a date or category column, or the first measure of a scatter.
     pub x: Option<usize>,
@@ -145,6 +171,24 @@ pub struct Chart {
     /// The columns a comparison chart puts side by side.
     #[serde(default)]
     pub cols: Vec<usize>,
+    /// The order of bars and slices.
+    #[serde(default)]
+    pub sort: Sort,
+    /// The most bars or slices drawn before the rest become "Other".
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// The palette slot of a one-colour chart.
+    #[serde(default)]
+    pub color: Option<usize>,
+    /// Write the value on each bar, point or slice.
+    #[serde(default)]
+    pub labels: Option<bool>,
+    /// Take a whole row, or half of one. Left out, the dashboard decides.
+    #[serde(default)]
+    pub wide: Option<bool>,
+    /// How it is drawn. Left out, the usual way for its kind.
+    #[serde(default)]
+    pub style: Option<Style>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -163,7 +207,14 @@ pub enum Kpi {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Spec {
     pub title: String,
+    /// The language of every word sheet-dash writes.
+    #[serde(default)]
+    pub lang: Lang,
+    /// Lay the dashboard out right to left.
     pub rtl: bool,
+    /// Weeks start on Saturday.
+    #[serde(default)]
+    pub saturday: bool,
     /// The main date column.
     pub date: Option<usize>,
     /// The step the trend and sparklines use.
@@ -245,6 +296,13 @@ pub struct ChartView {
     pub x_unit: Unit,
     /// Something the reader should know, such as that only a sample is drawn.
     pub note: String,
+    /// The look the user chose for this chart.
+    pub color: Option<usize>,
+    pub labels: Option<bool>,
+    pub wide: Option<bool>,
+    /// How to draw it, and the other ways it could be drawn.
+    pub style: Style,
+    pub styles: Vec<Style>,
 }
 
 #[derive(Serialize, Clone, Debug)]

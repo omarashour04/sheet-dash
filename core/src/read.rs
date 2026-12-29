@@ -1,5 +1,6 @@
 //! Turns an Excel or CSV file into rows of cells. The file is read whole and closed, never written.
 
+use crate::lang::{ltr, Lang};
 use crate::parse;
 use calamine::{Data, DataRef, Ods, Reader, SheetType, SheetVisible, Xls, XlsError, Xlsb, Xlsx, XlsxError};
 use std::collections::HashMap;
@@ -94,30 +95,65 @@ pub struct Book {
     pub sheets: Vec<Sheet>,
 }
 
+/// What was given in place of a spreadsheet.
+#[derive(Debug)]
+pub enum Given {
+    Folder,
+    Bare,
+    Extension(String),
+}
+
 #[derive(Debug)]
 pub enum Error {
     Missing,
     Empty,
     Password,
     Broken,
-    Unsupported(String),
+    Unsupported(Given),
     Busy,
     TooBig,
     Io(String),
 }
 
+impl Error {
+    /// What to tell the user, in their language.
+    pub fn message(&self, lang: Lang) -> String {
+        let text = match self {
+            Error::Missing => lang.pick("That file isn't there any more. It may have been moved or renamed.", "الملف لم يعد موجودًا. ربما نُقل أو أُعيدت تسميته."),
+            Error::Empty => lang.pick("This file has no data in it.", "لا توجد بيانات في هذا الملف."),
+            Error::Password => lang.pick(
+                "This file is password protected. Save a copy without the password in Excel, then open that copy here.",
+                "هذا الملف محمي بكلمة مرور. احفظ نسخة بدون كلمة المرور في Excel ثم افتح تلك النسخة هنا.",
+            ),
+            Error::Broken => lang.pick(
+                "This file seems to be damaged, or isn't really a spreadsheet. Try opening it in Excel and saving a new copy.",
+                "يبدو أن الملف تالف، أو ليس جدول بيانات فعلًا. جرّب فتحه في Excel وحفظ نسخة جديدة.",
+            ),
+            Error::Unsupported(what) => {
+                let what = match (what, lang) {
+                    (Given::Folder, Lang::En) => "a folder".to_string(),
+                    (Given::Folder, Lang::Ar) => "مجلد".to_string(),
+                    (Given::Bare, Lang::En) => "a file with no extension".to_string(),
+                    (Given::Bare, Lang::Ar) => "ملف بلا امتداد".to_string(),
+                    (Given::Extension(x), Lang::En) => format!("a .{x} file"),
+                    (Given::Extension(x), Lang::Ar) => format!("ملف من نوع {}", ltr(format!(".{x}"))),
+                };
+                return match lang {
+                    Lang::En => format!("sheet-dash reads Excel files (.xlsx, .xlsm, .xlsb, .xls, .ods) and CSV files (.csv, .tsv, .txt). This is {what}."),
+                    Lang::Ar => format!("يقرأ sheet-dash ملفات Excel {} وملفات CSV {}. هذا {what}.", ltr("(.xlsx, .xlsm, .xlsb, .xls, .ods)"), ltr("(.csv, .tsv, .txt)")),
+                };
+            }
+            Error::Busy => lang.pick("Another program is holding this file open. Close it there, then try again.", "برنامج آخر يفتح هذا الملف. أغلقه هناك ثم حاول مرة أخرى."),
+            Error::TooBig => lang.pick("This file is over 300 MB, which is more than sheet-dash can open.", "حجم الملف أكبر من 300 ميجابايت، وهو أكثر مما يستطيع sheet-dash فتحه."),
+            Error::Io(why) => return format!("{} {why}", lang.pick("Windows couldn't read this file:", "تعذّر على Windows قراءة هذا الملف:")),
+        };
+        text.to_string()
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Error::Missing => f.write_str("That file isn't there any more. It may have been moved or renamed."),
-            Error::Empty => f.write_str("This file has no data in it."),
-            Error::Password => f.write_str("This file is password protected. Save a copy without the password in Excel, then open that copy here."),
-            Error::Broken => f.write_str("This file seems to be damaged, or isn't really a spreadsheet. Try opening it in Excel and saving a new copy."),
-            Error::Unsupported(what) => write!(f, "sheet-dash reads Excel files (.xlsx, .xlsm, .xlsb, .xls, .ods) and CSV files (.csv, .tsv, .txt). This is {what}."),
-            Error::Busy => f.write_str("Another program is holding this file open. Close it there, then try again."),
-            Error::TooBig => f.write_str("This file is over 300 MB, which is more than sheet-dash can open."),
-            Error::Io(why) => write!(f, "Windows couldn't read this file: {why}"),
-        }
+        f.write_str(&self.message(Lang::En))
     }
 }
 
@@ -136,11 +172,11 @@ fn io_error(e: std::io::Error) -> Error {
 pub fn open(path: &Path) -> Result<Book, Error> {
     let meta = std::fs::metadata(path).map_err(io_error)?;
     if meta.is_dir() {
-        return Err(Error::Unsupported("a folder".into()));
+        return Err(Error::Unsupported(Given::Folder));
     }
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     if !matches!(extension.as_str(), "xlsx" | "xlsm" | "xltx" | "xlsb" | "xls" | "ods" | "csv" | "tsv" | "txt") {
-        let what = if extension.is_empty() { "a file with no extension".into() } else { format!("a .{extension} file") };
+        let what = if extension.is_empty() { Given::Bare } else { Given::Extension(extension) };
         return Err(Error::Unsupported(what));
     }
     if meta.len() == 0 {

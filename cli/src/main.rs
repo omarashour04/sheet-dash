@@ -1,6 +1,6 @@
 //! Prints what sheet-dash makes of a file, as JSON, and how long each step took.
 
-use sheetdash_core::{analyze, export, open, query, Filters, Options};
+use sheetdash_core::{analyze_in, export, open, query, Filters, LangChoice, Options, Speak};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -11,6 +11,7 @@ const USAGE: &str = "sheetdash <file> [options]
   --header N           use row N as the header, 0 for none
   --options JSON       corrections, e.g. {\"main\":\"Units\",\"aggs\":{\"Net\":\"average\"}}
   --keep-totals        count total rows as data
+  --lang en|ar|auto    the language of the words, auto by default
   --filters JSON       apply filters, e.g. {\"dates\":null,\"cats\":[{\"col\":2,\"codes\":[0]}]}
   --payload            print only the data and plan the exported file holds
   --view               print only the query result
@@ -22,6 +23,7 @@ fn run() -> Result<(), String> {
     let (mut file, mut options, mut filters) = (None::<PathBuf>, Options::default(), Filters::default());
     let (mut timings, mut payload, mut view_only) = (false, false, false);
     let (mut out, mut template) = (None::<PathBuf>, PathBuf::from("ui/dist-export/template.html"));
+    let mut speak = Speak::default();
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match a.as_str() {
@@ -34,6 +36,7 @@ fn run() -> Result<(), String> {
             "--header" => options.header_row = Some(value("--header")?.parse().map_err(|_| "--header needs a number")?),
             "--filters" => filters = serde_json::from_str(&value("--filters")?).map_err(|e| format!("bad filters: {e}"))?,
             "--export" => out = Some(value("--export")?.into()),
+            "--lang" => speak.choice = serde_json::from_value::<LangChoice>(value("--lang")?.into()).map_err(|_| "--lang needs en, ar or auto")?,
             "--template" => template = value("--template")?.into(),
             "--help" | "-h" => return Err(USAGE.into()),
             _ if file.is_none() && !a.starts_with("--") => file = Some(a.into()),
@@ -46,7 +49,7 @@ fn run() -> Result<(), String> {
     let book = open(&file).map_err(|e| e.to_string())?;
     let read = start.elapsed();
     let at = Instant::now();
-    let analysis = analyze(&book, &options).map_err(|e| e.to_string())?;
+    let analysis = analyze_in(&book, &options, speak).map_err(|e| e.to_string())?;
     let analysed = at.elapsed();
     let at = Instant::now();
     let view = query(&analysis.dataset, &analysis.spec, &filters);

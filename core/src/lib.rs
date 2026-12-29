@@ -3,14 +3,17 @@
 //! `query` is the one function that answers everything on screen. The app calls it natively and
 //! the exported file calls it through WebAssembly, so the two cannot disagree.
 
+pub mod custom;
 pub mod dates;
 pub mod export;
 pub mod fmt;
 mod insights;
+pub mod lang;
 pub mod model;
 mod query;
 pub mod theme;
 
+pub use lang::{Lang, LangChoice, Speak};
 pub use model::*;
 pub use query::query;
 
@@ -34,7 +37,7 @@ mod read;
 mod table;
 
 #[cfg(feature = "read")]
-pub use analyze::{analyze, Analysis, Assumption, ColumnInfo, Fix, Options, TableInfo};
+pub use analyze::{analyze, analyze_in, Analysis, Assumption, ColumnInfo, Fix, Options, TableInfo};
 #[cfg(feature = "read")]
 pub use ask::{Choice, Question};
 #[cfg(feature = "read")]

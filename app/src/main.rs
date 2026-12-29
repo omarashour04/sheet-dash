@@ -3,10 +3,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod mcp;
+mod settings;
 mod themes;
 
 use serde::Serialize;
-use sheetdash_core::{analyze, export, library, memory, open, query as run_query, Analysis, Book, Filters, Options, Spec, View};
+use sheetdash_core::{analyze_in, custom, export, library, memory, open, query as run_query, Analysis, Book, Chart, Filters, Lang, Options, Spec, Speak, View};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -24,13 +25,20 @@ struct Open {
 }
 
 #[derive(Default)]
-struct Current {
+pub(crate) struct Current {
     open: Mutex<Option<Arc<Open>>>,
+    /// The language chosen in Settings, and the one Windows is in.
+    pub(crate) speak: Mutex<Speak>,
 }
 
 impl Current {
+    pub(crate) fn speak(&self) -> Speak {
+        self.speak.lock().map(|s| *s).unwrap_or_default()
+    }
     fn get(&self) -> Result<Arc<Open>, String> {
-        self.open.lock().map_err(|_| "sheet-dash needs restarting.".to_string())?.clone().ok_or_else(|| "No file is open.".to_string())
+        let lang = self.speak().resolve(&[]);
+        let open = self.open.lock().map_err(|_| lang.pick("sheet-dash needs restarting.", "يحتاج sheet-dash إلى إعادة التشغيل.").to_string())?.clone();
+        open.ok_or_else(|| lang.pick("No file is open.", "لا يوجد ملف مفتوح.").to_string())
     }
     fn set(&self, open: Open) {
         if let Ok(mut slot) = self.open.lock() {
@@ -54,10 +62,16 @@ struct Dashboard {
     options: Options,
     /// Whether the corrections are saved for the next file like this.
     remembered: bool,
+    /// The columns a chart can be built from.
+    menu: custom::Menu,
+    /// The charts were arranged by the user.
+    shaped: bool,
 }
 
-fn dashboard(book: &Book, a: &Analysis, options: Options, remembered: bool) -> Dashboard {
+fn dashboard(book: &Book, a: &Analysis, options: Options, remembered: bool, shaped: bool) -> Dashboard {
     Dashboard {
+        menu: custom::menu(&a.dataset, &a.spec),
+        shaped,
         view: run_query(&a.dataset, &a.spec, &Filters::default()),
         spec: a.spec.clone(),
         assumptions: a.assumptions.clone(),
@@ -74,31 +88,44 @@ fn dashboard(book: &Book, a: &Analysis, options: Options, remembered: bool) -> D
 
 /// Runs heavy work away from the window. Anything that goes badly wrong becomes a message, not a crash.
 async fn worker<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(work)
-        .await
-        .unwrap_or_else(|_| Err("Something in this file couldn't be handled. Try saving a fresh copy of it in Excel.".into()))
+    tauri::async_runtime::spawn_blocking(work).await.unwrap_or_else(|_| {
+        Err("Something in this file couldn't be handled. Try saving a fresh copy of it in Excel.\nتعذّر التعامل مع شيء في هذا الملف. جرّب حفظ نسخة جديدة منه في Excel.".into())
+    })
 }
 
 /// Analyses a file with the corrections made earlier to one with the same columns, if any still work.
-pub(crate) fn analyze_remembered(book: &Book) -> Result<(Analysis, Vec<String>, Option<Options>), String> {
-    let first = analyze(book, &Options::default()).map_err(|e| e.to_string())?;
+pub(crate) fn analyze_remembered(book: &Book, speak: Speak) -> Result<(Analysis, Vec<String>, Option<Options>), String> {
+    let run = |options: &Options| analyze_in(book, options, speak).map_err(|e| e.message(speak.resolve(&[])));
+    let first = run(&Options::default())?;
     let key = memory::key(&first);
     if let Some(options) = memory::recall(&library::home(), &key, book) {
-        if let Ok(corrected) = analyze(book, &options) {
+        if let Ok(corrected) = run(&options) {
             return Ok((corrected, key, Some(options)));
         }
     }
     Ok((first, key, None))
 }
 
+/// Puts back the charts the user arranged for files like this. Says whether there were any.
+pub(crate) fn reshape(a: &mut Analysis, key: &[String]) -> bool {
+    let saved = memory::recall_charts(&library::home(), key, &a.dataset, &a.spec);
+    let found = saved.is_some();
+    if let Some(charts) = saved {
+        a.spec.charts = charts;
+    }
+    found
+}
+
 #[tauri::command]
 async fn load(app: AppHandle, path: String) -> Result<Dashboard, String> {
+    let speak = app.state::<Current>().speak();
     let (open, dash) = worker(move || {
         let path = PathBuf::from(path);
-        let book = open(&path).map_err(|e| e.to_string())?;
-        let (analysis, key, recalled) = analyze_remembered(&book)?;
+        let book = open(&path).map_err(|e| e.message(speak.resolve(&[])))?;
+        let (mut analysis, key, recalled) = analyze_remembered(&book, speak)?;
         let remembered = recalled.is_some();
-        let dash = dashboard(&book, &analysis, recalled.unwrap_or_default(), remembered);
+        let shaped = reshape(&mut analysis, &key);
+        let dash = dashboard(&book, &analysis, recalled.unwrap_or_default(), remembered, shaped);
         Ok((Open { path, book, analysis, key }, dash))
     })
     .await?;
@@ -109,12 +136,45 @@ async fn load(app: AppHandle, path: String) -> Result<Dashboard, String> {
 #[tauri::command]
 async fn refix(app: AppHandle, options: Options) -> Result<Dashboard, String> {
     let before = app.state::<Current>().get()?;
+    let speak = app.state::<Current>().speak();
     let (open, dash) = worker(move || {
-        let analysis = analyze(&before.book, &options).map_err(|e| e.to_string())?;
+        let mut analysis = analyze_in(&before.book, &options, speak).map_err(|e| e.message(speak.resolve(&[])))?;
         // The dashboard is right either way; not being able to save only means asking again next time.
         let saved = memory::remember(&library::home(), &before.key, &before.book, &options).is_ok();
         let remembered = saved && options != Options::default();
-        let dash = dashboard(&before.book, &analysis, options, remembered);
+        let shaped = reshape(&mut analysis, &before.key);
+        let dash = dashboard(&before.book, &analysis, options, remembered, shaped);
+        Ok((Open { path: before.path.clone(), book: before.book.clone(), analysis, key: before.key.clone() }, dash))
+    })
+    .await?;
+    app.state::<Current>().set(open);
+    Ok(dash)
+}
+
+/// Replaces the charts with the user's arrangement, or with none goes back to the automatic ones.
+#[tauri::command]
+async fn set_charts(app: AppHandle, charts: Option<Vec<Chart>>, options: Options) -> Result<Dashboard, String> {
+    let before = app.state::<Current>().get()?;
+    let speak = app.state::<Current>().speak();
+    let (open, dash) = worker(move || {
+        let home = library::home();
+        let mut analysis = before.analysis.clone();
+        let lang = analysis.spec.lang;
+        let shaped = charts.is_some();
+        match charts {
+            Some(charts) => {
+                analysis.spec.charts = charts
+                    .iter()
+                    .take(24)
+                    .map(|c| custom::check(&analysis.dataset, &analysis.spec, c))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| lang.pick(e, "لا يمكن رسم هذا المخطط من هذه الأعمدة.").to_string())?;
+            }
+            None => analysis = analyze_in(&before.book, &options, speak).map_err(|e| e.message(lang))?,
+        }
+        memory::remember_charts(&home, &before.key, &analysis.dataset, shaped.then_some(analysis.spec.charts.as_slice()))?;
+        let remembered = options != Options::default();
+        let dash = dashboard(&before.book, &analysis, options, remembered, shaped);
         Ok((Open { path: before.path.clone(), book: before.book.clone(), analysis, key: before.key.clone() }, dash))
     })
     .await?;
@@ -150,14 +210,25 @@ fn same_file(source: &Path, target: &Path) -> bool {
     matches!((std::fs::canonicalize(source), std::fs::canonicalize(target)), (Ok(a), Ok(b)) if a == b)
 }
 
-fn write_export(open: &Open, target: &Path) -> Result<(), String> {
-    if same_file(&open.path, target) {
-        return Err("That is the file you opened. sheet-dash never changes it, so choose another name.".into());
+pub(crate) fn never_the_source(source: &Path, target: &Path, lang: Lang) -> Result<(), String> {
+    if same_file(source, target) {
+        return Err(lang
+            .pick("That is the file you opened. sheet-dash never changes it, so choose another name.", "هذا هو الملف الذي فتحته. لا يغيّره sheet-dash أبدًا، فاختر اسمًا آخر.")
+            .into());
     }
+    Ok(())
+}
+
+fn save_failed(lang: Lang, e: impl std::fmt::Display) -> String {
+    format!("{} {e}", lang.pick("Couldn't save the file:", "تعذّر حفظ الملف:"))
+}
+
+fn write_export(open: &Open, target: &Path) -> Result<(), String> {
     let a = &open.analysis;
+    never_the_source(&open.path, target, a.spec.lang)?;
     let colours = library::current(&library::home());
     let html = export::page(TEMPLATE, &a.dataset, &a.spec, &a.assumptions, Some(&colours));
-    std::fs::write(target, html).map_err(|e| format!("Couldn't save the file: {e}"))
+    std::fs::write(target, html).map_err(|e| save_failed(a.spec.lang, e))
 }
 
 #[tauri::command]
@@ -186,12 +257,20 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|a| a == "--mcp") {
         return mcp::serve();
     }
+    let current = Current::default();
+    if let Ok(mut speak) = current.speak.lock() {
+        speak.choice = library::language(&library::home());
+    }
     tauri::Builder::default()
-        .manage(Current::default())
+        .manage(current)
         .invoke_handler(tauri::generate_handler![
             load,
             refix,
+            set_charts,
             query,
+            settings::settings,
+            settings::set_language,
+            settings::forget,
             pick,
             export_html,
             initial_file,

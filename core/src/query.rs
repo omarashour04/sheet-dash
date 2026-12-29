@@ -1,8 +1,10 @@
 //! One function answers everything on screen: `query(dataset, spec, filters) -> view`.
 
-use crate::dates::{self, WEEKDAYS};
+use crate::custom;
+use crate::dates;
 use crate::fmt::{already_says, isolate};
 use crate::insights::insights;
+use crate::lang::{ltr, Lang};
 use crate::model::*;
 
 /// Most bars a category chart draws before the rest become "Other".
@@ -162,8 +164,11 @@ fn color_ranks(all: &[Acc], counting: bool) -> Vec<usize> {
     rank
 }
 
-fn prefixed(agg: Agg, name: &str) -> String {
-    let word = if agg == Agg::Sum { "Total" } else { "Average" };
+/// The column sheet-dash works out when a sheet lists scores side by side.
+pub(crate) const OVERALL: [&str; 2] = ["Overall average", "المتوسط العام"];
+
+fn prefixed(agg: Agg, name: &str, lang: Lang) -> String {
+    let word = if agg == Agg::Sum { lang.pick("Total", "إجمالي") } else { lang.pick("Average", "متوسط") };
     if already_says(name, agg) {
         name.to_string()
     } else {
@@ -171,16 +176,70 @@ fn prefixed(agg: Agg, name: &str) -> String {
     }
 }
 
+/// "Amount" or "Average Price", or the rows themselves.
+fn what(data: &Dataset, measure: Option<usize>, agg: Agg, lang: Lang) -> String {
+    let Some(c) = measure.and_then(|m| data.columns.get(m)) else { return lang.pick("Rows", "عدد الصفوف").into() };
+    if agg == Agg::Average && !OVERALL.contains(&c.name.as_str()) && !already_says(&c.name, agg) {
+        prefixed(agg, &c.name, lang)
+    } else {
+        isolate(&c.name)
+    }
+}
+
+/// The user's title, or one written from what the chart shows.
+fn title(data: &Dataset, c: &Chart, lang: Lang) -> String {
+    if !c.title.is_empty() {
+        return c.title.clone();
+    }
+    let name = |i: Option<usize>| i.and_then(|i| data.columns.get(i)).map(|c| isolate(&c.name)).unwrap_or_else(|| lang.pick("Rows", "الصفوف").to_string());
+    let what = what(data, c.y, c.agg, lang);
+    match c.kind {
+        ChartKind::Trend => format!("{what} {}", lang.pick("over time", "عبر الزمن")),
+        ChartKind::Bars | ChartKind::Donut => format!("{what} {} {}", lang.pick("by", "حسب"), name(c.x)),
+        ChartKind::Stacked => match lang {
+            Lang::En => format!("{what} over time by {}", name(c.split)),
+            Lang::Ar => format!("{what} عبر الزمن حسب {}", name(c.split)),
+        },
+        ChartKind::Weekday => format!("{what} {}", lang.pick("by weekday", "حسب أيام الأسبوع")),
+        ChartKind::Histogram => match lang {
+            Lang::En => format!("How {} is spread", name(c.y)),
+            Lang::Ar => format!("توزيع {}", name(c.y)),
+        },
+        ChartKind::Scatter => format!("{} {} {}", name(c.y), lang.pick("against", "مقابل"), name(c.x)),
+        ChartKind::Compare => {
+            let columns: Vec<&Column> = c.cols.iter().filter_map(|&i| data.columns.get(i)).collect();
+            let subjects = c.agg == Agg::Average && columns.iter().all(|c| c.nums().iter().all(|v| !(*v > 100.0)));
+            match (c.agg, subjects) {
+                (_, true) => lang.pick("Average by subject", "المتوسط حسب المادة"),
+                (Agg::Average, _) => lang.pick("Average by column", "المتوسط حسب العمود"),
+                (Agg::Sum, _) => lang.pick("Total by column", "الإجمالي حسب العمود"),
+            }
+            .into()
+        }
+    }
+}
+
+/// A category word as shown: the empty ones are named in the chosen language.
+fn shown(word: &str, lang: Lang) -> String {
+    if word == BLANK {
+        lang.pick(BLANK, "(فارغ)").into()
+    } else {
+        word.into()
+    }
+}
+
 fn kpi(data: &Dataset, spec: &Spec, mask: &Mask, k: &Kpi) -> Option<KpiView> {
+    let lang = spec.lang;
     let (label, col, counting, agg, unit) = match *k {
         Kpi::Measure { col } => {
             let c = data.columns.get(col)?;
-            (prefixed(c.agg, &c.name), Some(col), false, c.agg, c.unit())
+            (prefixed(c.agg, &c.name, lang), Some(col), false, c.agg, c.unit())
         }
-        Kpi::Rows => ("Rows".to_string(), None, true, Agg::Sum, Unit::default()),
+        Kpi::Rows => (lang.pick("Rows", "الصفوف").to_string(), None, true, Agg::Sum, Unit::default()),
         Kpi::PerRow { col } => {
             let c = data.columns.get(col)?;
-            (format!("{} per row", prefixed(Agg::Average, &c.name)), Some(col), false, Agg::Average, c.unit())
+            let average = prefixed(Agg::Average, &c.name, lang);
+            (format!("{average} {}", lang.pick("per row", "لكل صف")), Some(col), false, Agg::Average, c.unit())
         }
         Kpi::Distinct { col } => {
             let c = data.columns.get(col)?;
@@ -191,7 +250,11 @@ fn kpi(data: &Dataset, spec: &Spec, mask: &Mask, k: &Kpi) -> Option<KpiView> {
             }
             // The blank word is empty once an export has dropped an ID column's text.
             let n = seen.iter().zip(words).filter(|(s, w)| **s && w.as_str() != BLANK).count();
-            return Some(KpiView { label: format!("Unique {}", isolate(&c.name)), value: Some(n as f64), unit: Unit::default(), spark: Vec::new() });
+            let label = match lang {
+                Lang::En => format!("Unique {}", isolate(&c.name)),
+                Lang::Ar => format!("عدد القيم المختلفة في {}", isolate(&c.name)),
+            };
+            return Some(KpiView { label, value: Some(n as f64), unit: Unit::default(), spark: Vec::new() });
         }
     };
     let y = measure(data, col);
@@ -214,12 +277,13 @@ fn kpi(data: &Dataset, spec: &Spec, mask: &Mask, k: &Kpi) -> Option<KpiView> {
 }
 
 fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart) -> ChartView {
+    let lang = spec.lang;
     let counting = c.y.is_none();
     let y = measure(data, c.y);
     let y_column = c.y.and_then(|i| data.columns.get(i));
     let mut view = ChartView {
         kind: c.kind,
-        title: c.title.clone(),
+        title: title(data, c, lang),
         unit: y_column.map(|c| c.unit()).unwrap_or_default(),
         col: None,
         split_col: None,
@@ -227,18 +291,23 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
         series: Vec::new(),
         points: Vec::new(),
         x_name: c.x.and_then(|i| data.columns.get(i)).map(|c| c.name.clone()).unwrap_or_default(),
-        y_name: y_column.map(|c| c.name.clone()).unwrap_or_else(|| "Rows".into()),
+        y_name: y_column.map(|c| c.name.clone()).unwrap_or_else(|| lang.pick("Rows", "الصفوف").into()),
         x_unit: Unit::default(),
         note: String::new(),
+        color: c.color,
+        labels: c.labels,
+        wide: c.wide,
+        style: Style::Columns,
+        styles: Vec::new(),
     };
     let selected_codes = |col: usize| filters.cats.iter().find(|f| f.col == col && !f.codes.is_empty()).map(|f| f.codes.as_slice());
     let series = |values: Vec<Option<f64>>, name: &str| Series { name: name.to_string(), values, color: 0, code: None, dimmed: false };
 
     match c.kind {
         ChartKind::Trend | ChartKind::Stacked => {
-            let (Some(x), Some(step)) = (c.x, spec.step) else { return view };
+            let (Some(x), Some(step)) = (c.x, spec.step) else { return dress(data, c, view) };
             let days = data.columns[x].dates();
-            let Some((first, last)) = span(days.iter().copied()) else { return view };
+            let Some((first, last)) = span(days.iter().copied()) else { return dress(data, c, view) };
             let ignore = mask.of(&[Some(x), c.split]);
             let base = dates::period(first, step);
             let periods = (dates::period(last, step) - base + 1).clamp(0, 5000);
@@ -246,13 +315,13 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
             for p in base..base + periods {
                 let range = [dates::start(p, step), dates::start(p + 1, step) - 1];
                 let selected = spec.date == Some(x) && filters.dates.is_some_and(|[a, b]| range[0] <= b && range[1] >= a);
-                view.items.push(Item { label: dates::label(p, step), range: Some(range), selected, ..Item::default() });
+                view.items.push(Item { label: dates::label(p, step, lang), range: Some(range), selected, ..Item::default() });
             }
             if c.kind == ChartKind::Trend {
                 let totals = by_period(days, step, first, last, y, mask.rows(ignore));
                 view.series.push(series(totals.iter().map(|a| a.value(counting, c.agg)).collect(), &view.y_name));
             } else {
-                let Some(split) = c.split else { return view };
+                let Some(split) = c.split else { return dress(data, c, view) };
                 let (words, codes) = data.columns[split].cats();
                 view.split_col = Some(split);
                 let all = by_code(words.len(), codes, y, 0..data.rows);
@@ -264,12 +333,12 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
                     let rows = mask.rows(ignore).filter(|&r| codes[r] as usize == code);
                     let values = by_period(days, step, first, last, y, rows).iter().map(|a| a.value(counting, c.agg)).collect();
                     let dimmed = picked.is_some_and(|p| !p.contains(&(code as u32)));
-                    view.series.push(Series { name: words[code].clone(), values, color: ranks[code], code: Some(code as u32), dimmed });
+                    view.series.push(Series { name: shown(&words[code], lang), values, color: ranks[code], code: Some(code as u32), dimmed });
                 }
             }
         }
         ChartKind::Bars | ChartKind::Donut => {
-            let Some(x) = c.x else { return view };
+            let Some(x) = c.x else { return dress(data, c, view) };
             let (words, codes) = data.columns[x].cats();
             view.col = Some(x);
             let totals = by_code(words.len(), codes, y, mask.rows(mask.of(&[Some(x)])));
@@ -280,35 +349,44 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
             let mut order: Vec<usize> = (0..words.len()).filter(|&i| totals[i].rows > 0 || is_picked(i)).collect();
             order.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
             let mut rest = Vec::new();
-            if c.kind == ChartKind::Bars && order.len() > TOP + 1 {
+            let most = c.limit.map_or(TOP, |n| n.clamp(2, 30));
+            // One leftover is shown as itself unless the user set the number.
+            let spare = usize::from(c.limit.is_none());
+            if (c.kind == ChartKind::Bars || c.limit.is_some()) && order.len() > most + spare {
                 // A chosen category stays on the chart even when it is a small one.
-                let mut top: Vec<usize> = order.iter().copied().filter(|&i| is_picked(i)).take(TOP).collect();
+                let mut top: Vec<usize> = order.iter().copied().filter(|&i| is_picked(i)).take(most).collect();
                 for &i in &order {
-                    if top.len() < TOP && !top.contains(&i) {
+                    if top.len() < most && !top.contains(&i) {
                         top.push(i);
                     }
                 }
                 rest = order.iter().copied().filter(|i| !top.contains(i)).collect();
                 order.retain(|i| top.contains(i));
             }
+            // Which are kept goes by size; how they are lined up is the user's choice.
+            match c.sort {
+                Sort::Largest => {}
+                Sort::Smallest => order.reverse(),
+                Sort::Name => order.sort_by(|&a, &b| words[a].to_lowercase().cmp(&words[b].to_lowercase())),
+            }
             let mut values = Vec::new();
             for &i in &order {
                 values.push(totals[i].value(counting, c.agg));
-                view.items.push(Item { label: words[i].clone(), codes: vec![i as u32], selected: is_picked(i), color: ranks[i], ..Item::default() });
+                view.items.push(Item { label: shown(&words[i], lang), codes: vec![i as u32], selected: is_picked(i), color: ranks[i], ..Item::default() });
             }
             if !rest.is_empty() {
                 let mut other = Acc::default();
                 rest.iter().for_each(|&i| other.merge(totals[i]));
                 values.push(other.value(counting, c.agg));
                 view.items.push(Item {
-                    label: format!("Other ({})", rest.len()),
+                    label: format!("{} ({})", lang.pick("Other", "أخرى"), rest.len()),
                     selected: rest.iter().all(|&i| is_picked(i)),
                     codes: rest.iter().map(|&i| i as u32).collect(),
                     color: TOP,
                     ..Item::default()
                 });
             }
-            if c.kind == ChartKind::Donut {
+            if custom::additive(data, c.y, c.agg) {
                 let whole: f64 = values.iter().flatten().sum();
                 for (item, value) in view.items.iter_mut().zip(&values) {
                     item.share = value.filter(|_| whole > 0.0).map(|v| v / whole);
@@ -317,7 +395,7 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
             view.series.push(series(values, &view.y_name));
         }
         ChartKind::Weekday => {
-            let Some(x) = c.x else { return view };
+            let Some(x) = c.x else { return dress(data, c, view) };
             let days = data.columns[x].dates();
             let mut totals = [Acc::default(); 7];
             for row in mask.rows(0) {
@@ -326,14 +404,14 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
                 }
             }
             // Arabic sheets start the week on Saturday.
-            let first = if spec.rtl { 5 } else { 0 };
+            let first = if spec.saturday { 5 } else { 0 };
             let order: Vec<usize> = (0..7).map(|i| (first + i) % 7).collect();
-            view.items = order.iter().map(|&d| Item { label: WEEKDAYS[d].into(), ..Item::default() }).collect();
+            view.items = order.iter().map(|&d| Item { label: dates::weekday_name(d, lang).into(), ..Item::default() }).collect();
             view.series.push(series(order.iter().map(|&d| totals[d].value(counting, c.agg)).collect(), &view.y_name));
         }
         ChartKind::Histogram => {
-            let Some(values) = y else { return view };
-            let Some(bins) = Bins::of(values) else { return view };
+            let Some(values) = y else { return dress(data, c, view) };
+            let Some(bins) = Bins::of(values) else { return dress(data, c, view) };
             let mut counts = vec![0usize; bins.count];
             for row in mask.rows(0) {
                 if values[row].is_finite() {
@@ -343,24 +421,28 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
             let unit = view.unit.clone();
             view.items = (0..bins.count).map(|i| Item { label: bins.label(i), ..Item::default() }).collect();
             if !unit.currency.is_empty() {
-                view.note = format!("Values in {}", unit.currency);
+                view.note = format!("{} {}", lang.pick("Values in", "القيم بعملة"), ltr(&unit.currency));
             } else if unit.percent {
-                view.note = "Values in %".into();
+                view.note = lang.pick("Values in %", "القيم نسب مئوية").into();
             }
             view.x_name = view.y_name.clone();
             view.x_unit = unit;
             view.unit = Unit::default();
-            view.y_name = "Rows".into();
-            view.series.push(series(counts.into_iter().map(|n| Some(n as f64)).collect(), "Rows"));
+            view.y_name = lang.pick("Rows", "الصفوف").into();
+            view.series.push(series(counts.into_iter().map(|n| Some(n as f64)).collect(), &view.y_name));
         }
         ChartKind::Scatter => {
-            let (Some(x), Some(xs), Some(ys)) = (c.x, measure(data, c.x), y) else { return view };
+            let (Some(x), Some(xs), Some(ys)) = (c.x, measure(data, c.x), y) else { return dress(data, c, view) };
             view.x_unit = data.columns[x].unit();
             let both: Vec<usize> = mask.rows(0).filter(|&r| xs[r].is_finite() && ys[r].is_finite()).collect();
             let stride = both.len().div_ceil(POINTS).max(1);
             view.points = both.iter().step_by(stride).map(|&r| [xs[r], ys[r]]).collect();
             if stride > 1 {
-                view.note = format!("{} of {} rows drawn", view.points.len(), both.len());
+                let (drawn, all) = (view.points.len(), both.len());
+                view.note = match lang {
+                    Lang::En => format!("{drawn} of {all} rows drawn"),
+                    Lang::Ar => format!("رُسم {} من أصل {} من الصفوف", ltr(drawn), ltr(all)),
+                };
             }
         }
         ChartKind::Compare => {
@@ -375,10 +457,17 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
                 view.items.push(Item { label: column.name.clone(), ..Item::default() });
                 view.unit = column.unit();
             }
-            view.y_name = if c.agg == Agg::Sum { "Total" } else { "Average" }.into();
+            view.y_name = if c.agg == Agg::Sum { lang.pick("Total", "الإجمالي") } else { lang.pick("Average", "المتوسط") }.into();
             view.series.push(series(values, &view.y_name));
         }
     }
+    dress(data, c, view)
+}
+
+/// The way the chart is drawn, chosen from the ways that suit what it shows.
+fn dress(data: &Dataset, c: &Chart, mut view: ChartView) -> ChartView {
+    view.styles = custom::styles(data, c, view.items.len());
+    view.style = c.style.filter(|s| view.styles.contains(s)).unwrap_or(view.styles[0]);
     view
 }
 
@@ -433,7 +522,7 @@ pub fn query(data: &Dataset, spec: &Spec, filters: &Filters) -> View {
         .filter_map(|&col| {
             let column = data.columns.get(col)?;
             let (words, codes) = column.cats();
-            let shown = by_code(words.len(), codes, None, mask.rows(mask.of(&[Some(col)])));
+            let passing = by_code(words.len(), codes, None, mask.rows(mask.of(&[Some(col)])));
             let all = by_code(words.len(), codes, None, 0..data.rows);
             let picked = filters.cats.iter().find(|f| f.col == col);
             let mut order: Vec<usize> = (0..words.len()).filter(|&i| all[i].rows > 0).collect();
@@ -442,8 +531,8 @@ pub fn query(data: &Dataset, spec: &Spec, filters: &Filters) -> View {
                 .into_iter()
                 .map(|i| FilterOption {
                     code: i as u32,
-                    label: words[i].clone(),
-                    count: shown[i].rows,
+                    label: shown(&words[i], spec.lang),
+                    count: passing[i].rows,
                     selected: picked.is_some_and(|f| f.codes.contains(&(i as u32))),
                 })
                 .collect();

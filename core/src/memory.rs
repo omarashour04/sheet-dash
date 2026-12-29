@@ -2,6 +2,9 @@
 //! Only headers, sheet names and the choices are kept, never the data.
 
 use crate::analyze::{Analysis, Options};
+use crate::custom;
+use crate::model::{Chart, Dataset, Spec};
+use crate::query::OVERALL;
 use crate::read::Book;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -58,10 +61,91 @@ pub fn remember(home: &Path, key: &[String], book: &Book, options: &Options) -> 
     let extra = records.len().saturating_sub(MOST);
     records.drain(..extra);
     let json = serde_json::to_string(&records).map_err(|e| e.to_string())?;
-    // Written beside the old one first, so a crash can't leave half a file.
-    let new = home.join(format!("corrections.{}.tmp", std::process::id()));
-    fs::create_dir_all(home)
-        .and_then(|()| fs::write(&new, json))
-        .and_then(|()| fs::rename(&new, file(home)))
-        .map_err(|e| format!("Your corrections couldn't be saved for next time: {e}"))
+    write(home, &file(home), json).map_err(|e| format!("Your corrections couldn't be saved for next time: {e}"))
+}
+
+/// Written beside the old one first, so a crash can't leave half a file.
+fn write(home: &Path, to: &Path, json: String) -> std::io::Result<()> {
+    let new = to.with_extension(format!("{}.tmp", std::process::id()));
+    fs::create_dir_all(home).and_then(|()| fs::write(&new, json)).and_then(|()| fs::rename(&new, to))
+}
+
+/// A chart the user shaped. Columns are kept by name, as their places can change.
+#[derive(Serialize, Deserialize)]
+struct Shaped {
+    chart: Chart,
+    x: Option<String>,
+    y: Option<String>,
+    split: Option<String>,
+    cols: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Layout {
+    columns: Vec<String>,
+    charts: Vec<Shaped>,
+}
+
+fn layouts(home: &Path) -> Vec<Layout> {
+    fs::read_to_string(home.join("charts.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Saves how the charts were arranged for files with these columns; `None` goes back to automatic.
+pub fn remember_charts(home: &Path, key: &[String], data: &Dataset, charts: Option<&[Chart]>) -> Result<(), String> {
+    let mut all = layouts(home);
+    let known = all.len();
+    all.retain(|l| l.columns != key);
+    let name = |i: usize| data.columns.get(i).map(|c| c.name.clone());
+    if let Some(charts) = charts {
+        let charts = charts
+            .iter()
+            .map(|c| Shaped { chart: c.clone(), x: c.x.and_then(name), y: c.y.and_then(name), split: c.split.and_then(name), cols: c.cols.iter().filter_map(|&i| name(i)).collect() })
+            .collect();
+        all.push(Layout { columns: key.to_vec(), charts });
+    } else if all.len() == known {
+        return Ok(());
+    }
+    let extra = all.len().saturating_sub(MOST);
+    all.drain(..extra);
+    let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
+    write(home, &home.join("charts.json"), json).map_err(|e| format!("Your charts couldn't be saved for next time: {e}"))
+}
+
+/// The saved arrangement, without any chart whose columns this file no longer has.
+pub fn recall_charts(home: &Path, key: &[String], data: &Dataset, spec: &Spec) -> Option<Vec<Chart>> {
+    let layout = layouts(home).into_iter().find(|l| l.columns == key)?;
+    let find = |wanted: &str| {
+        // The column sheet-dash works out is named in the dashboard's language.
+        data.columns.iter().position(|c| c.name == wanted || (OVERALL.contains(&wanted) && OVERALL.contains(&c.name.as_str())))
+    };
+    let charts = layout.charts.into_iter().filter_map(|s| {
+        let at = |name: &Option<String>| match name {
+            Some(n) => find(n).map(Some),
+            None => Some(None),
+        };
+        let mut chart = s.chart;
+        (chart.x, chart.y, chart.split) = (at(&s.x)?, at(&s.y)?, at(&s.split)?);
+        chart.cols = s.cols.iter().map(|n| find(n)).collect::<Option<_>>()?;
+        custom::check(data, spec, &chart).ok()
+    });
+    Some(charts.collect())
+}
+
+/// Forgets every saved correction and chart arrangement.
+pub fn forget_all(home: &Path) -> Result<(), String> {
+    for name in ["corrections.json", "charts.json"] {
+        match fs::remove_file(home.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("Couldn't forget: {e}")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// How many kinds of file something is remembered for.
+pub fn count(home: &Path) -> usize {
+    let mut keys: Vec<Vec<String>> = all(home).into_iter().map(|r| r.columns).chain(layouts(home).into_iter().map(|l| l.columns)).collect();
+    keys.sort();
+    keys.dedup();
+    keys.len()
 }

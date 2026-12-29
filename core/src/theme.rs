@@ -1,6 +1,7 @@
 //! Colour themes: the built-in ones, checking a theme someone wrote or uploaded, and working out
 //! every colour the screen needs from the few a theme names.
 
+use crate::lang::{ltr, Lang};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -237,6 +238,20 @@ fn warnings(m: &Parsed, which: &str) -> Vec<String> {
         out.push(format!("{which}: chart colour {} barely shows on the cards.", faint.join(", ")));
     }
     out
+}
+
+/// A warning in the chosen language. The English is the key.
+pub fn warning_in(warning: &str, lang: Lang) -> String {
+    let (Lang::Ar, Some((mode, what))) = (lang, warning.split_once(": ")) else { return warning.into() };
+    let mode = if mode == "Light" { "الوضع الفاتح" } else { "الوضع الداكن" };
+    let what = if let Some(rest) = what.strip_prefix("chart colour ") {
+        format!("ألوان الرسم {} تكاد لا تظهر على البطاقات.", ltr(rest.split(" barely").next().unwrap_or_default()))
+    } else if what.starts_with("muted") {
+        "النص الثانوي صعب القراءة على البطاقات.".into()
+    } else {
+        "النص صعب القراءة على البطاقات.".into()
+    };
+    format!("{mode}: {what}")
 }
 
 /// A file name made from the theme's name: letters and digits joined by hyphens.

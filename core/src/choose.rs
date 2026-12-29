@@ -4,12 +4,11 @@ use crate::analyze::Assumption;
 use crate::dates;
 use crate::fmt::isolate;
 use crate::insights::correlation;
+use crate::lang::Lang;
 use crate::model::*;
 use crate::profile::fold_arabic;
-use crate::query::{query, span};
+use crate::query::{query, span, OVERALL};
 
-/// The column sheet-dash works out when a sheet lists scores side by side.
-pub(crate) const OVERALL: &str = "Overall average";
 const MAX_CHARTS: usize = 6;
 
 /// How many different values a column holds, blanks aside.
@@ -58,7 +57,7 @@ fn measure_score(column: &Column, rows: usize) -> f64 {
     let headline = mentions(&column.name, &["amount", "total", "revenue", "sales", "grand", "المبلغ", "اجمالي", "مبيعات", "ايراد"]);
     let mostly = present(column) as f64 / rows.max(1) as f64;
     let flat = if distinct(column) < 2 { 60.0 } else { 0.0 };
-    let worked_out = if column.name == OVERALL { 45.0 } else { 0.0 };
+    let worked_out = if OVERALL.contains(&column.name.as_str()) { 45.0 } else { 0.0 };
     base + if headline { 20.0 } else { 0.0 } + mostly * 10.0 + worked_out - flat
 }
 
@@ -132,16 +131,19 @@ fn similar_columns(data: &Dataset) -> Vec<usize> {
     best
 }
 
-fn list(names: &[String]) -> String {
+fn list(names: &[String], lang: Lang) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
-        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+        [head @ .., last] => match lang {
+            Lang::En => format!("{} and {last}", head.join(", ")),
+            Lang::Ar => format!("{} و{last}", head.join("، ")),
+        },
     }
 }
 
 /// Adds each row's mean across the score columns, unless the sheet already has a total or average.
-fn add_overall(data: &mut Dataset, group: &[usize], out: &mut Vec<Assumption>) {
+fn add_overall(data: &mut Dataset, group: &[usize], lang: Lang, out: &mut Vec<Assumption>) {
     let first = &data.columns[group[0]];
     let already = data.columns.iter().any(|c| c.kind.is_measure() && mentions(&c.name, &["total", "average", "avg", "overall", "متوسط", "مجموع", "معدل"]));
     if group.len() < 3 || first.agg != Agg::Average || already {
@@ -158,9 +160,14 @@ fn add_overall(data: &mut Dataset, group: &[usize], out: &mut Vec<Assumption>) {
         })
         .collect();
     let names: Vec<String> = group.iter().map(|&i| isolate(&data.columns[i].name)).collect();
-    let column = Column { name: OVERALL.into(), kind: first.kind, agg: Agg::Average, currency: first.currency.clone(), data: Values::Num(values) };
+    let name = lang.pick(OVERALL[0], OVERALL[1]);
+    let column = Column { name: name.into(), kind: first.kind, agg: Agg::Average, currency: first.currency.clone(), data: Values::Num(values) };
     data.columns.push(column);
-    out.push(Assumption::new("overall".into(), format!("\"{OVERALL}\" is each row's average of {}.", list(&names)), None));
+    let text = match lang {
+        Lang::En => format!("\"{name}\" is each row's average of {}.", list(&names, lang)),
+        Lang::Ar => format!("«{name}» هو متوسط {} في كل صف.", list(&names, lang)),
+    };
+    out.push(Assumption::new("overall".into(), text, None));
 }
 
 fn trend_step(days: &[i32], year_only: bool) -> Option<Step> {
@@ -212,17 +219,10 @@ fn says_something(data: &Dataset, spec: &Spec, chart: &Chart) -> bool {
     mean == 0.0 || spread / mean.abs() >= 0.02
 }
 
-fn titled(data: &Dataset, measure: Option<usize>) -> String {
-    match measure.map(|m| &data.columns[m]) {
-        None => "Rows".into(),
-        Some(c) if c.agg == Agg::Average && c.name != OVERALL && !mentions(&c.name, &["average", "avg", "متوسط"]) => format!("Average {}", isolate(&c.name)),
-        Some(c) => isolate(&c.name),
-    }
-}
-
-fn chart(kind: ChartKind, title: String, x: Option<usize>, y: Option<usize>, data: &Dataset) -> Chart {
+/// A chart with no title of its own: `query` writes one in the dashboard's language.
+fn chart(kind: ChartKind, x: Option<usize>, y: Option<usize>, data: &Dataset) -> Chart {
     let agg = y.map(|y| data.columns[y].agg).unwrap_or_default();
-    Chart { kind, title, x, y, agg, split: None, cols: Vec::new() }
+    Chart { kind, title: String::new(), x, y, agg, split: None, cols: Vec::new(), sort: Sort::default(), limit: None, color: None, labels: None, wide: None, style: None }
 }
 
 /// Columns that can be summed or stacked into shares: counts and sums with nothing negative.
@@ -231,15 +231,12 @@ fn additive(data: &Dataset, measure: Option<usize>) -> bool {
 }
 
 /// The dashboard, and every measure with its score, best first. `main` is the measure the user asked for.
-pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], main: Option<&str>, out: &mut Vec<Assumption>) -> (Spec, Vec<(usize, f64)>) {
+pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], main: Option<&str>, lang: Lang, out: &mut Vec<Assumption>) -> (Spec, Vec<(usize, f64)>) {
     let rows = data.rows;
     let similar = similar_columns(data);
     if !similar.is_empty() {
-        add_overall(data, &similar, out);
+        add_overall(data, &similar, lang, out);
     }
-
-    let arabic = data.columns.iter().filter(|c| c.name.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c))).count();
-    let rtl = arabic * 2 > data.columns.len();
 
     // Every measure, best first; ties go to the one further left.
     let mut measures: Vec<(usize, f64)> = data
@@ -250,7 +247,9 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], mai
         .map(|(i, c)| (i, measure_score(c, rows)))
         .collect();
     measures.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    if let Some(at) = main.and_then(|m| measures.iter().position(|&(i, _)| data.columns[i].name == m)) {
+    // The worked-out average keeps being chosen when the language, and so its name, changes.
+    let same = |name: &str, wanted: &str| name == wanted || (OVERALL.contains(&name) && OVERALL.contains(&wanted));
+    if let Some(at) = main.and_then(|m| measures.iter().position(|&(i, _)| same(&data.columns[i].name, m))) {
         let chosen = measures.remove(at);
         measures.insert(0, chosen);
     }
@@ -298,7 +297,9 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], mai
 
     let mut spec = Spec {
         title,
-        rtl,
+        lang,
+        rtl: false,
+        saturday: false,
         date,
         step,
         measure: primary,
@@ -309,38 +310,28 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], mai
     };
 
     // Charts, each with a score.
-    let name = |i: usize| isolate(&data.columns[i].name);
-    let what = titled(data, primary);
     let mut candidates: Vec<(f64, Chart)> = Vec::new();
     if let (Some(d), Some(_)) = (date, step) {
-        candidates.push((100.0, chart(ChartKind::Trend, format!("{what} over time"), Some(d), primary, data)));
+        candidates.push((100.0, chart(ChartKind::Trend, Some(d), primary, data)));
     }
     if !similar.is_empty() {
-        let first = &data.columns[similar[0]];
-        let subjects = first.agg == Agg::Average && similar.iter().all(|&i| data.columns[i].nums().iter().all(|v| !(*v > 100.0)));
-        let heading = match (first.agg, subjects) {
-            (_, true) => "Average by subject",
-            (Agg::Average, _) => "Average by column",
-            (Agg::Sum, _) => "Total by column",
-        };
-        let mut c = chart(ChartKind::Compare, heading.into(), None, None, data);
-        c.agg = first.agg;
+        let mut c = chart(ChartKind::Compare, None, None, data);
+        c.agg = data.columns[similar[0]].agg;
         c.cols = similar.clone();
         candidates.push((95.0, c));
     }
     let mut donut_taken = false;
     for (rank, &g) in groups.iter().enumerate().take(4) {
-        let heading = format!("{what} by {}", name(g));
         let slices = distinct(&data.columns[g]) + usize::from(data.columns[g].cats().0.iter().any(|w| w == BLANK));
         // One donut at most; the next small category gets bars.
         let (kind, score) = if slices <= 5 && additive(data, primary) && !donut_taken { (ChartKind::Donut, 72.0) } else { (ChartKind::Bars, 80.0) };
         donut_taken |= kind == ChartKind::Donut;
-        candidates.push((score - rank as f64 * 9.0, chart(kind, heading, Some(g), primary, data)));
+        candidates.push((score - rank as f64 * 9.0, chart(kind, Some(g), primary, data)));
     }
     if let (Some(d), Some(_)) = (date, step) {
         if let Some(&g) = groups.iter().find(|&&g| (2..=5).contains(&distinct(&data.columns[g]))) {
             if additive(data, primary) {
-                let mut c = chart(ChartKind::Stacked, format!("{what} over time by {}", name(g)), Some(d), primary, data);
+                let mut c = chart(ChartKind::Stacked, Some(d), primary, data);
                 c.split = Some(g);
                 candidates.push((62.0, c));
             }
@@ -348,17 +339,17 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], mai
         let column = &data.columns[d];
         let weekdays = column.dates().iter().filter(|&&d| d != NO_DATE).fold(0u8, |seen, &d| seen | 1 << dates::weekday(d)).count_ones();
         if matches!(step, Some(Step::Day | Step::Week | Step::Month)) && distinct(column) >= 14 && weekdays >= 4 {
-            candidates.push((48.0, chart(ChartKind::Weekday, format!("{what} by weekday"), Some(d), primary, data)));
+            candidates.push((48.0, chart(ChartKind::Weekday, Some(d), primary, data)));
         }
     }
     if let Some(m) = primary {
         if distinct(&data.columns[m]) >= 10 && rows >= 20 {
-            candidates.push((52.0, chart(ChartKind::Histogram, format!("How {} is spread", name(m)), None, Some(m), data)));
+            candidates.push((52.0, chart(ChartKind::Histogram, None, Some(m), data)));
         }
     }
     // The most strongly linked pair of measures.
     let mut pair: Option<(f64, usize, usize)> = None;
-    let plain: Vec<usize> = measures.iter().copied().filter(|&m| data.columns[m].name != OVERALL && distinct(&data.columns[m]) > 10).take(6).collect();
+    let plain: Vec<usize> = measures.iter().copied().filter(|&m| !OVERALL.contains(&data.columns[m].name.as_str()) && distinct(&data.columns[m]) > 10).take(6).collect();
     for (i, &a) in plain.iter().enumerate() {
         for &b in &plain[i + 1..] {
             let (xs, ys) = (data.columns[a].nums(), data.columns[b].nums());
@@ -371,28 +362,27 @@ pub(crate) fn choose(data: &mut Dataset, title: String, year_only: &[usize], mai
         }
     }
     if let Some((_, x, y)) = pair {
-        candidates.push((58.0, chart(ChartKind::Scatter, format!("{} against {}", name(y), name(x)), Some(x), Some(y), data)));
+        candidates.push((58.0, chart(ChartKind::Scatter, Some(x), Some(y), data)));
     }
     // A second measure, so a sheet with little else still fills the page.
     if let Some(&m) = measures.iter().skip(1).find(|&&m| !similar.contains(&m)) {
-        let second = titled(data, Some(m));
         if let Some(&g) = groups.first() {
-            candidates.push((40.0, chart(ChartKind::Bars, format!("{second} by {}", name(g)), Some(g), Some(m), data)));
+            candidates.push((40.0, chart(ChartKind::Bars, Some(g), Some(m), data)));
         }
         if let (Some(d), Some(_)) = (date, step) {
-            candidates.push((38.0, chart(ChartKind::Trend, format!("{second} over time"), Some(d), Some(m), data)));
+            candidates.push((38.0, chart(ChartKind::Trend, Some(d), Some(m), data)));
         }
     }
     // With something to count but no measure, counting rows is the measure.
     if primary.is_some() {
         if let Some(&g) = groups.first() {
-            candidates.push((30.0, chart(ChartKind::Bars, format!("Rows by {}", name(g)), Some(g), None, data)));
+            candidates.push((30.0, chart(ChartKind::Bars, Some(g), None, data)));
         }
     }
 
     // Spreads of the other numbers, for sheets that would otherwise look bare.
     for (rank, &m) in measures.iter().skip(1).filter(|&&m| distinct(&data.columns[m]) >= 8 && rows >= 20).take(3).enumerate() {
-        candidates.push((20.0 - rank as f64, chart(ChartKind::Histogram, format!("How {} is spread", name(m)), None, Some(m), data)));
+        candidates.push((20.0 - rank as f64, chart(ChartKind::Histogram, None, Some(m), data)));
     }
 
     candidates.sort_by(|a, b| b.0.total_cmp(&a.0));

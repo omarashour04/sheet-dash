@@ -1,7 +1,7 @@
 //! The theme commands behind the Theme panel. Colours are checked and worked out in the core.
 
 use serde::Serialize;
-use sheetdash_core::{library, theme, theme::Resolved, theme::Theme};
+use sheetdash_core::{library, theme, theme::Resolved, theme::Theme, Lang};
 use tauri::WebviewWindow;
 
 #[derive(Serialize)]
@@ -10,10 +10,15 @@ pub struct Themes {
     current: String,
 }
 
+fn worded(mut theme: Resolved, lang: Lang) -> Resolved {
+    theme.warnings = theme.warnings.iter().map(|w| theme::warning_in(w, lang)).collect();
+    theme
+}
+
 #[tauri::command]
-pub fn themes() -> Themes {
+pub fn themes(lang: Lang) -> Themes {
     let home = library::home();
-    Themes { all: library::list(&home), current: library::current(&home).id }
+    Themes { all: library::list(&home).into_iter().map(|t| worded(t, lang)).collect(), current: library::current(&home).id }
 }
 
 #[tauri::command]
@@ -23,8 +28,8 @@ pub fn use_theme(id: String) -> Result<(), String> {
 
 /// The colours as they would look, without saving anything.
 #[tauri::command]
-pub fn preview_theme(theme: Theme) -> Result<Resolved, String> {
-    theme::resolve(&theme, false)
+pub fn preview_theme(theme: Theme, lang: Lang) -> Result<Resolved, String> {
+    theme::resolve(&theme, false).map(|t| worded(t, lang))
 }
 
 fn keep(theme: &Theme) -> Result<Resolved, String> {

@@ -1,9 +1,17 @@
 //! Calendar arithmetic on day numbers (days since 1970-01-01).
 
+use crate::lang::Lang;
 use crate::model::Step;
 
 pub const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 pub const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const ARABIC_MONTHS: [&str; 12] = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"];
+const ARABIC_WEEKDAYS: [&str; 7] = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"];
+
+/// The name of a weekday, 0 being Monday.
+pub fn weekday_name(day: usize, lang: Lang) -> &'static str {
+    lang.pick(WEEKDAYS, ARABIC_WEEKDAYS)[day % 7]
+}
 
 /// Day number of a calendar date (Howard Hinnant's algorithm).
 pub fn days(y: i32, m: u32, d: u32) -> i32 {
@@ -77,14 +85,17 @@ pub fn start(p: i32, step: Step) -> i32 {
     }
 }
 
-pub fn label(p: i32, step: Step) -> String {
+pub fn label(p: i32, step: Step, lang: Lang) -> String {
     let (y, m, d) = civil(start(p, step));
-    let month = MONTHS[m as usize - 1];
+    let month = lang.pick(MONTHS, ARABIC_MONTHS)[m as usize - 1];
     match step {
         Step::Day => format!("{d} {month} {y}"),
         Step::Week => format!("{d} {month} {y}"),
         Step::Month => format!("{month} {y}"),
-        Step::Quarter => format!("Q{} {y}", (m - 1) / 3 + 1),
+        Step::Quarter => match lang {
+            Lang::En => format!("Q{} {y}", (m - 1) / 3 + 1),
+            Lang::Ar => format!("الربع {} {y}", ["الأول", "الثاني", "الثالث", "الرابع"][(m as usize - 1) / 3]),
+        },
         Step::Year => y.to_string(),
     }
 }
@@ -120,6 +131,7 @@ mod tests {
         assert_eq!(start(period(z, Step::Quarter), Step::Quarter), days(2025, 7, 1));
         assert_eq!(start(period(z, Step::Year), Step::Year), days(2025, 1, 1));
         assert_eq!(start(period(z, Step::Week), Step::Week), days(2025, 8, 11));
-        assert_eq!(label(period(z, Step::Quarter), Step::Quarter), "Q3 2025");
+        assert_eq!(label(period(z, Step::Quarter), Step::Quarter, Lang::En), "Q3 2025");
+        assert_eq!(label(period(z, Step::Month), Step::Month, Lang::Ar), "أغسطس 2025");
     }
 }

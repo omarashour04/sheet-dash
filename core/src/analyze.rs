@@ -1,10 +1,12 @@
 //! The whole pipeline: pick a sheet, find its table, type the columns, choose the dashboard.
 
-use crate::choose::{self, OVERALL};
+use crate::choose;
 use crate::fmt::isolate;
+use crate::lang::{self, count_ar, ltr, Lang, Speak, ROW};
 use crate::model::*;
 use crate::parse::DateOrder;
 use crate::profile::{self, Profile};
+use crate::query::OVERALL;
 use crate::ask::{self, Doubt, Question};
 use crate::read::{Book, Error, Sheet};
 use crate::table::{self, Table};
@@ -109,6 +111,11 @@ fn weight(table: &Table, sheet: &Sheet) -> f64 {
 }
 
 pub fn analyze(book: &Book, options: &Options) -> Result<Analysis, Error> {
+    analyze_in(book, options, Speak::default())
+}
+
+/// The same, writing every word in the language chosen.
+pub fn analyze_in(book: &Book, options: &Options, speak: Speak) -> Result<Analysis, Error> {
     let chosen = options.sheet.filter(|&i| i < book.sheets.len());
     let tables: Vec<(usize, Table)> = book
         .sheets
@@ -127,6 +134,7 @@ pub fn analyze(book: &Book, options: &Options) -> Result<Analysis, Error> {
         return Err(Error::Empty);
     }
     let sheet = &book.sheets[index];
+    let lang = speak.resolve(&table.names);
 
     let mut assumptions = Vec::new();
     let sheets: Vec<String> = book.sheets.iter().map(|s| s.name.clone()).collect();
@@ -134,15 +142,20 @@ pub fn analyze(book: &Book, options: &Options) -> Result<Analysis, Error> {
         let others: Vec<String> = sheets.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, n)| isolate(n)).collect();
         assumptions.push(Assumption::new(
             "sheet".into(),
-            format!("Showing the sheet {}. Not shown: {}.", isolate(&sheet.name), others.join(", ")),
+            match lang {
+                Lang::En => format!("Showing the sheet {}. Not shown: {}.", isolate(&sheet.name), others.join(", ")),
+                Lang::Ar => format!("تُعرض ورقة {}. الأوراق غير المعروضة: {}.", isolate(&sheet.name), others.join("، ")),
+            },
             Some(Fix::Sheet { options: sheets.clone(), current: index }),
         ));
     }
     let header_row = table.header.map_or(0, |h| h.1 + 1);
-    let header_text = match table.header {
-        None => "No header row was found, so the columns are numbered.".to_string(),
-        Some((top, last)) if top != last => format!("Rows {} and {} are the header, joined.", top + 1, last + 1),
-        Some(_) => format!("Row {header_row} is the header."),
+    let header_text = match (table.header, lang) {
+        (None, _) => lang.pick("No header row was found, so the columns are numbered.", "لم يُعثر على صف عناوين، فرُقّمت الأعمدة.").to_string(),
+        (Some((top, last)), Lang::En) if top != last => format!("Rows {} and {} are the header, joined.", top + 1, last + 1),
+        (Some((top, last)), Lang::Ar) if top != last => format!("الصفان {} و{} هما العناوين، وقد دُمجا.", ltr(top + 1), ltr(last + 1)),
+        (Some(_), Lang::En) => format!("Row {header_row} is the header."),
+        (Some(_), Lang::Ar) => format!("الصف {} هو صف العناوين.", ltr(header_row)),
     };
     // Only worth saying when it could have been something else.
     let first_filled = sheet.rows.iter().position(|r| r.iter().any(|c| !c.is_empty()));
@@ -151,25 +164,41 @@ pub fn analyze(book: &Book, options: &Options) -> Result<Analysis, Error> {
         assumptions.push(Assumption::new("header".into(), header_text, Some(Fix::Header { current: header_row })));
     }
     if table.totals > 0 {
-        let text = if table.totals == 1 { "1 total row was set aside so nothing is counted twice.".into() } else { format!("{} total rows were set aside so nothing is counted twice.", table.totals) };
+        let n = table.totals;
+        let text = match lang {
+            Lang::En if n == 1 => "1 total row was set aside so nothing is counted twice.".into(),
+            Lang::En => format!("{n} total rows were set aside so nothing is counted twice."),
+            Lang::Ar => format!("استُبعدت صفوف الإجماليات (عددها {}) حتى لا يُحسب شيء مرتين.", ltr(n)),
+        };
         assumptions.push(Assumption::new("totals".into(), text, Some(Fix::Totals { keep: false })));
     } else if options.keep_totals {
-        assumptions.push(Assumption::new("totals".into(), "Total rows are counted as ordinary rows.".into(), Some(Fix::Totals { keep: true })));
+        let text = lang.pick("Total rows are counted as ordinary rows.", "صفوف الإجماليات تُحتسب كصفوف عادية.");
+        assumptions.push(Assumption::new("totals".into(), text.into(), Some(Fix::Totals { keep: true })));
     }
     if table.notes > 0 || table.repeated > 0 {
         let mut parts = Vec::new();
         if table.notes > 0 {
-            parts.push(format!("{} note or title row{}", table.notes, if table.notes == 1 { "" } else { "s" }));
+            parts.push(match lang {
+                Lang::En => format!("{} note or title row{}", table.notes, if table.notes == 1 { "" } else { "s" }),
+                Lang::Ar => format!("{} من الملاحظات أو العناوين", count_ar(table.notes, &ROW)),
+            });
         }
         if table.repeated > 0 {
-            parts.push(format!("{} repeated header row{}", table.repeated, if table.repeated == 1 { "" } else { "s" }));
+            parts.push(match lang {
+                Lang::En => format!("{} repeated header row{}", table.repeated, if table.repeated == 1 { "" } else { "s" }),
+                Lang::Ar => format!("{} من صفوف العناوين المكررة", count_ar(table.repeated, &ROW)),
+            });
         }
-        assumptions.push(Assumption::new("skipped".into(), format!("Skipped {}.", parts.join(" and ")), None));
+        let text = match lang {
+            Lang::En => format!("Skipped {}.", parts.join(" and ")),
+            Lang::Ar => format!("تم تخطّي {}.", parts.join(" و")),
+        };
+        assumptions.push(Assumption::new("skipped".into(), text, None));
     }
 
-    let mut profiles: Vec<Profile> = profile::profile(sheet, &table, options, &mut assumptions);
+    let mut profiles: Vec<Profile> = profile::profile(sheet, &table, options, lang, &mut assumptions);
     // The name sheet-dash uses for its own column must stay free.
-    profiles.iter_mut().filter(|p| p.column.name == OVERALL).for_each(|p| p.column.name.push_str(" (sheet)"));
+    profiles.iter_mut().filter(|p| OVERALL.contains(&p.column.name.as_str())).for_each(|p| p.column.name.push_str(" (sheet)"));
     let columns: Vec<ColumnInfo> = profiles
         .iter()
         .map(|p| ColumnInfo {
@@ -179,7 +208,7 @@ pub fn analyze(book: &Book, options: &Options) -> Result<Analysis, Error> {
             currency: p.column.currency.clone(),
             confidence: p.confidence,
             reasons: p.reasons.clone(),
-            agg_reason: p.adding.why.to_string(),
+            agg_reason: lang::why(lang, p.adding.why).to_string(),
             agg_sure: p.adding.sure,
         })
         .collect();
@@ -190,9 +219,13 @@ pub fn analyze(book: &Book, options: &Options) -> Result<Analysis, Error> {
         .collect();
     let mut dataset = Dataset { rows: table.rows.len(), columns: profiles.into_iter().map(|p| p.column).collect() };
     let title = book.name.rsplit_once('.').map_or(book.name.as_str(), |(stem, _)| stem).to_string();
-    let (spec, measures) = choose::choose(&mut dataset, title, &year_only, options.main.as_deref(), &mut assumptions);
+    let arabic = lang::mostly_arabic(&table.names);
+    let (mut spec, measures) = choose::choose(&mut dataset, title, &year_only, options.main.as_deref(), lang, &mut assumptions);
+    spec.rtl = lang == Lang::Ar;
+    // Arabic sheets and Arabic readers start the week on Saturday.
+    spec.saturday = arabic || spec.rtl;
     let rival_sheets: Vec<(usize, String)> = rival_sheets.into_iter().map(|i| (i, sheets[i].clone())).collect();
-    let questions = ask::questions(&dataset, &spec, &doubts, &measures, &rival_sheets, options);
+    let questions = ask::questions(&dataset, &spec, &doubts, &measures, &rival_sheets, options, lang);
     let measures = measures.into_iter().map(|(i, _)| dataset.columns[i].name.clone()).collect();
     let info = TableInfo { sheet: sheet.name.clone(), sheets, header_row, rows: dataset.rows, columns: table.cols.len() };
     Ok(Analysis { dataset, spec, assumptions, columns, table: info, questions, measures })

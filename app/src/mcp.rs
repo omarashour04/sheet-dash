@@ -5,7 +5,7 @@
 //! replace existing ones.
 
 use serde_json::{json, Value};
-use sheetdash_core::{analyze, export, fmt, library, open, query, theme, Analysis, Book, Filters, Options};
+use sheetdash_core::{analyze_in, export, fmt, library, open, query, theme, Analysis, Book, Filters, Options, Speak};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -131,7 +131,15 @@ fn read(args: &Value) -> Result<(PathBuf, Book, Analysis), String> {
     }
     options.header_row = args.get("header_row").and_then(Value::as_u64).map(|n| n as usize);
     // The same corrections as in the app, so both give the same numbers. Asking for a certain sheet or header overrules them.
-    let analysis = if options == Options::default() { crate::analyze_remembered(&book)?.0 } else { analyze(&book, &options).map_err(|e| e.to_string())? };
+    // The language set in the app, so a dashboard made by an AI reads like one made by hand.
+    let speak = Speak { choice: library::language(&library::home()), ..Speak::default() };
+    let analysis = if options == Options::default() {
+        let (mut analysis, key, _) = crate::analyze_remembered(&book, speak)?;
+        crate::reshape(&mut analysis, &key);
+        analysis
+    } else {
+        analyze_in(&book, &options, speak).map_err(|e| e.to_string())?
+    };
     Ok((path, book, analysis))
 }
 
@@ -165,7 +173,7 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
             let (_, book, a) = read(args)?;
             let view = query(&a.dataset, &a.spec, &Filters::default());
             // The names carry invisible marks that keep Arabic readable on screen; an AI doesn't need them.
-            let plain = |s: &str| s.replace(['\u{2068}', '\u{2069}'], "");
+            let plain = |s: &str| s.replace(['\u{2066}', '\u{2068}', '\u{2069}'], "");
             Ok(json!({
                 "file": book.name,
                 "sheet": a.table.sheet,
