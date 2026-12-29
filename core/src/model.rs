@@ -212,6 +212,8 @@ pub struct Item {
     pub selected: bool,
     /// Palette slot, stable across filtering.
     pub color: usize,
+    /// A donut slice's part of the whole, from 0 to 1.
+    pub share: Option<f64>,
 }
 
 #[derive(Serialize, Clone, Debug)]

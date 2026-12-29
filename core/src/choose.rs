@@ -104,13 +104,17 @@ fn group_score(column: &Column, rows: usize) -> Option<f64> {
 fn similar_columns(data: &Dataset) -> Vec<usize> {
     let summary = ["total", "average", "avg", "mean", "overall", "sum", "متوسط", "مجموع", "اجمالي", "معدل"];
     let mut best: Vec<usize> = Vec::new();
-    for agg in [Agg::Average, Agg::Sum] {
-        for kind in [Kind::Number, Kind::Money] {
+    let mut currencies: Vec<&str> = data.columns.iter().map(|c| c.currency.as_str()).collect();
+    currencies.sort_unstable();
+    currencies.dedup();
+    let sorts = [Agg::Average, Agg::Sum].into_iter().flat_map(|a| [Kind::Number, Kind::Money].into_iter().map(move |k| (a, k)));
+    for (agg, kind) in sorts {
+        for currency in &currencies {
             let group: Vec<(usize, f64, f64)> = data
                 .columns
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| c.kind == kind && c.agg == agg && !mentions(&c.name, &summary) && distinct(c) > 1)
+                .filter(|(_, c)| c.kind == kind && c.agg == agg && c.currency == *currency && !mentions(&c.name, &summary) && distinct(c) > 1)
                 .filter_map(|(i, c)| {
                     let (min, max) = c.nums().iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
                     (max > 0.0).then_some((i, min, max))

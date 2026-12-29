@@ -296,7 +296,7 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
             let mut values = Vec::new();
             for &i in &order {
                 values.push(totals[i].value(counting, c.agg));
-                view.items.push(Item { label: words[i].clone(), codes: vec![i as u32], selected: is_picked(i), color: ranks[i], range: None });
+                view.items.push(Item { label: words[i].clone(), codes: vec![i as u32], selected: is_picked(i), color: ranks[i], ..Item::default() });
             }
             if !rest.is_empty() {
                 let mut other = Acc::default();
@@ -307,8 +307,14 @@ fn chart(data: &Dataset, spec: &Spec, filters: &Filters, mask: &Mask, c: &Chart)
                     selected: rest.iter().all(|&i| is_picked(i)),
                     codes: rest.iter().map(|&i| i as u32).collect(),
                     color: TOP,
-                    range: None,
+                    ..Item::default()
                 });
+            }
+            if c.kind == ChartKind::Donut {
+                let whole: f64 = values.iter().flatten().sum();
+                for (item, value) in view.items.iter_mut().zip(&values) {
+                    item.share = value.filter(|_| whole > 0.0).map(|v| v / whole);
+                }
             }
             view.series.push(series(values, &view.y_name));
         }
