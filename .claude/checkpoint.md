@@ -6,8 +6,10 @@ Read by the haiku-scribe plugin (the `checkpoint` skill and the `scribe` agent).
 - Repo: `C:\SIDE BITCHES\sheet-dash` (git, remote `origin` = the private GitHub repo `omarashour04/sheet-dash`, branch `main`)
 - Notes: the vault `C:\SIDE BITCHES\VAULT\TOOLS` (not git; other projects share it)
   - `CLAUDE.md`: the vault's rules. `wiki\_schema.md`: page formats, read before creating a page.
-  - Hub: `wiki\projects\sheet-dash.md`. Status, decisions, open questions and next action live only here.
-  - `wiki\_hot.md`, `wiki\index.md`, `wiki\log.md`, `wiki\_idx_*.md`
+  - Hub: `wiki\sheet-dash\sheet-dash.md`. Status, decisions, open questions and next action live only here.
+  - All pages: `wiki\sheet-dash\`, listed on the hub under `### Pages`
+  - Shared: `wiki\overview.md` (links the projects), `wiki\_hot.md`, `wiki\index.md`, `wiki\log.md`. In the last three, write
+    page names as plain text, never `[[links]]`
   - `raw\` is immutable: files may be added, never changed or deleted.
 - Change only sheet-dash pages, its `_hot.md` block and its own rows elsewhere. Re-read a shared file just
   before editing it, and never rewrite the whole file.
@@ -22,37 +24,37 @@ Commit on `main` in the repo above. Work done in a `.worktrees\` branch is merge
 brief, and finished work only. Unfinished work is left out and named in the log entry.
 
 ## Check command
-None. The scribe instead confirms that each new page has its `index.md` row, its sub-index row and the
-right page count.
+None. The scribe instead confirms that each new page has its row on the hub under `### Pages`, and that
+the counts in `index.md` are right.
 
 ## Style
 Plain, short sentences, absolute dates. No invented facts: mark guesses `*(inference)*`. A page stays under
 150 lines. Every page carries `projects: [sheet-dash]` and ends with `## Sources`.
-Quality reference: `wiki\analyses\sheet-dash-100k-timings.md`.
+Quality reference: `wiki\sheet-dash\sheet-dash-100k-timings.md`.
 
 ## Before the brief (main session only)
 - Code finished: `cargo test --workspace` passes (report every failure) and `npm run build` in `ui\` is clean.
 - `git status --short` and `git log origin/main..main`: cover finished work from every session.
 
 ## Order
-notes edits → one commit → push → confirm the index rows and counts.
+notes edits → one commit → push → confirm the hub rows and counts.
 A checkpoint with no code changes edits the vault and commits nothing.
 
 ## Jobs
+A page never links a page of another project. When both projects use the same thing, it goes in `wiki\overview.md`.
 
 ### checkpoint
-1. Hub `wiki\projects\sheet-dash.md`: rewrite `## Status` and `## Next action` from the brief, add new lines
+1. Hub `wiki\sheet-dash\sheet-dash.md`: rewrite `## Status` and `## Next action` from the brief, add new lines
    under `## Decisions` (never delete one; mark a replaced one as replaced), and update `updated:`.
 2. `wiki\_hot.md`: only the sheet-dash block, 5 lines at most, moved to the top of the project blocks.
 3. `wiki\log.md`: append an entry (format below).
-4. When a feature changed: update its page in `wiki\concepts\` with the brief's text, and `updated:`. The hub's
-   `## Design` lists the pages. Sessions read these instead of the code, so they must stay right.
+4. When a feature changed: update its page in `wiki\sheet-dash\` with the brief's text, and `updated:`. The hub's
+   `### Pages` lists them. Sessions read these instead of the code, so they must stay right.
 
 ### page (a new wiki page)
 1. Read `_schema.md`. Create the page at the path the brief gives, with its front-matter and layout.
-2. Add it to `wiki\index.md` (under Recently Active, and update the counts) and to its `_idx_*.md`
-   (analyses go under the sheet-dash heading).
-3. Link it from the hub, then do the `checkpoint` job.
+2. Add its row to the hub under `### Pages`, and update both counts in `wiki\index.md`.
+3. Then do the `checkpoint` job.
 
 ### ingest
 1. Copy the source into `raw\` first. Follow INGEST in the vault's `CLAUDE.md`, with the brief's text.

@@ -60,8 +60,9 @@ Never create `wiki/` or `raw/` here. Code here, wiki pages there.
   Read at most 5 wiki pages per query.
 - Follow `<VAULT>\CLAUDE.md` for ingest, query and lint, and `<VAULT>\wiki\_schema.md` for page formats.
 - `<VAULT>\raw\` is immutable. Copy a source there before ingesting it.
-- Results go to `<VAULT>\wiki\analyses\`. Raw logs and data stay here.
+- Results go to `<VAULT>\wiki\sheet-dash\`. Raw logs and data stay here.
 - Update `_hot.md` and `log.md` only at checkpoints: after an ingest or lint, after a real
   result, or when asked. Never for a query.
-- Project hub: `<VAULT>\wiki\projects\sheet-dash.md`. Design decisions go in its `## Decisions`.
-- Building the first version: also read `<VAULT>\wiki\projects\sheet-dash-plan.md` and `sheet-dash-build-spec.md`.
+- Project hub: `<VAULT>\wiki\sheet-dash\sheet-dash.md`. Design decisions go in its `## Decisions`.
+  All of the project's pages are in that folder. What the projects share: `<VAULT>\wiki\overview.md`.
+- Building the first version: also read `<VAULT>\wiki\sheet-dash\sheet-dash-plan.md` and `sheet-dash-build-spec.md`.
